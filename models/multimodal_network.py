@@ -92,6 +92,8 @@ class MultimodalFewShotNetwork(nn.Module):
           use_edge_matching=cfg.model.get('use_edge_matching', False),
           edge_match_vis_mode=cfg.model.get('edge_match_vis_mode', 'both'),
           edge_match_diff_gamma=cfg.model.get('edge_match_diff_gamma', 0.25),
+          use_pairwise_gmn=cfg.model.get('use_pairwise_gmn', False),
+          pairwise_start_layer=cfg.model.get('pairwise_start_layer', 1),
           app_feat_dim=app_feat_dim,
           app_mlp_dim=cfg.model.app_mlp_dim,
           app_graph_dropout=cfg.model.app_graph_dropout,

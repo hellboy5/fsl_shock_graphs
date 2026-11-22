@@ -49,6 +49,44 @@ def _build_rev_edge_index(edge_index, num_nodes):
   return rev_idx, has_rev
 
 
+def _cross_graph_attention(H_q, H_s, M_q, M_s, scale=10.0, paired=False):
+  """Shared bidirectional cross-graph attention for Siamese (3D) and Pairwise (4D) tensors."""
+  H_q_n = F.normalize(H_q, p=2, dim=-1)
+  H_s_n = F.normalize(H_s, p=2, dim=-1)
+  if paired:
+    cos_sim = torch.einsum("qsid, qsjd -> qsij", H_q_n, H_s_n)
+    mask_s = ~M_s.unsqueeze(2)
+    mask_q = ~M_q.unsqueeze(3)
+  else:
+    cos_sim = torch.einsum("qid, sjd -> qsij", H_q_n, H_s_n)
+    mask_s = ~M_s.unsqueeze(0).unsqueeze(2)
+    mask_q = ~M_q.unsqueeze(1).unsqueeze(3)
+  scores = cos_sim * scale
+  A_q2s = torch.nan_to_num(F.softmax(scores.masked_fill(mask_s, -1e9), dim=-1), nan=0.0)
+  A_s2q = torch.nan_to_num(F.softmax(scores.masked_fill(mask_q, -1e9), dim=-2), nan=0.0)
+  return cos_sim, A_q2s, A_s2q
+
+
+def _expand_batch_graphs(x, edge_index, edge_attr, batch, rev_idx, has_rev, num_graphs, repeat_count):
+  """Expands a PyG batch into (N_query * N_support) isolated pairs with strictly sorted batch indices."""
+  dev = x.device
+  N, E = x.size(0), edge_index.size(1)
+  x_p = x.repeat(repeat_count, 1)
+  e_p = edge_attr.repeat(repeat_count, 1)
+  r_idx = torch.arange(repeat_count, device=dev)
+  if E > 0:
+    ei_p = (edge_index.unsqueeze(0) + (r_idx * N).view(repeat_count, 1, 1)).permute(1, 0, 2).reshape(2, repeat_count * E)
+  else:
+    ei_p = edge_index.repeat(1, repeat_count)
+  batch_p = (batch.unsqueeze(0) + (r_idx * num_graphs).view(repeat_count, 1)).reshape(repeat_count * N)
+  if rev_idx is not None and has_rev is not None:
+    rev_p = (rev_idx.unsqueeze(0) + (r_idx * E).view(repeat_count, 1)).reshape(repeat_count * E)
+    has_p = has_rev.repeat(repeat_count)
+  else:
+    rev_p, has_p = None, None
+  return x_p, ei_p, e_p, batch_p, rev_p, has_p
+
+
 def compute_cross_transformer_reconstruction_distance(
     h1_final,
     h2_final,
@@ -64,6 +102,7 @@ def compute_cross_transformer_reconstruction_distance(
     app_running_mean=None,
     return_gnn_dist=False,
     use_global_dist=True,
+    paired=False,
 ):
   """Computes unpooled Bidirectional CrossTransformers Set-to-Set Keypoint Distance."""
   h1_seeds = h1_final
@@ -71,20 +110,28 @@ def compute_cross_transformer_reconstruction_distance(
   batch1_seeds = batch1
   batch2_seeds = batch2
 
-  H_q, M_q = to_dense_batch(h1_seeds, batch1_seeds, batch_size=N_query)
-  H_s, M_s = to_dense_batch(h2_seeds, batch2_seeds, batch_size=N_support)
-
-  # Global GNN Graph Anchor
-  h_q_global = F.normalize(
-      (H_q * M_q.unsqueeze(-1)).sum(dim=1), p=2, dim=-1
-  )
-  h_s_global = F.normalize((H_s * M_s.unsqueeze(-1)).sum(dim=1), p=2, dim=-1)
-  gnn_global_cos = torch.matmul(h_q_global, h_s_global.t())
+  if paired:
+    P = N_query * N_support
+    H_q_p, M_q_p = to_dense_batch(h1_seeds, batch1_seeds, batch_size=P)
+    H_s_p, M_s_p = to_dense_batch(h2_seeds, batch2_seeds, batch_size=P)
+    H_q = H_q_p.view(N_support, N_query, H_q_p.size(1), H_q_p.size(2)).transpose(0, 1)
+    H_s = H_s_p.view(N_query, N_support, H_s_p.size(1), H_s_p.size(2))
+    M_q = M_q_p.view(N_support, N_query, M_q_p.size(1)).transpose(0, 1)
+    M_s = M_s_p.view(N_query, N_support, M_s_p.size(1))
+    h_q_global = F.normalize((H_q * M_q.unsqueeze(-1)).sum(dim=2), p=2, dim=-1)
+    h_s_global = F.normalize((H_s * M_s.unsqueeze(-1)).sum(dim=2), p=2, dim=-1)
+    gnn_global_cos = (h_q_global * h_s_global).sum(dim=-1)
+  else:
+    H_q, M_q = to_dense_batch(h1_seeds, batch1_seeds, batch_size=N_query)
+    H_s, M_s = to_dense_batch(h2_seeds, batch2_seeds, batch_size=N_support)
+    # Global GNN Graph Anchor
+    h_q_global = F.normalize(
+        (H_q * M_q.unsqueeze(-1)).sum(dim=1), p=2, dim=-1
+    )
+    h_s_global = F.normalize((H_s * M_s.unsqueeze(-1)).sum(dim=1), p=2, dim=-1)
+    gnn_global_cos = torch.matmul(h_q_global, h_s_global.t())
   gnn_global_dist = 2.0 - 2.0 * gnn_global_cos
   global_cos = gnn_global_cos
-
-  H_q = F.normalize(H_q, p=2, dim=-1)
-  H_s = F.normalize(H_s, p=2, dim=-1)
 
   use_late_app = (
       app_recon_alpha is not None
@@ -159,18 +206,17 @@ def compute_cross_transformer_reconstruction_distance(
 
   global_dist = 2.0 - 2.0 * global_cos
 
-  cos_sim_gnn = torch.einsum("qid, sjd -> qsij", H_q, H_s)
-  K_q_counts = M_q.sum(dim=-1, keepdim=True).clamp(min=1.0)
-  K_s_counts = M_s.sum(dim=-1, keepdim=True).t().clamp(min=1.0)
+  cos_sim_gnn, A_q2s_g, A_s2q_g = _cross_graph_attention(
+      H_q, H_s, M_q, M_s, scale=10.0, paired=paired
+  )
+  K_q_counts = M_q.sum(dim=-1).clamp(min=1.0) if paired else M_q.sum(dim=-1, keepdim=True).clamp(min=1.0)
+  K_s_counts = M_s.sum(dim=-1).clamp(min=1.0) if paired else M_s.sum(dim=-1, keepdim=True).t().clamp(min=1.0)
+  M_q_err = M_q if paired else M_q.unsqueeze(1)
+  M_s_err = M_s if paired else M_s.unsqueeze(0)
 
   # 1. Standalone GNN Branch Reconstruction Distance (for Dual-Loss Co-Training)
-  scores_gnn = cos_sim_gnn * 10.0
-  A_q2s_g = torch.nan_to_num(
-      F.softmax(scores_gnn.masked_fill(~M_s.unsqueeze(0).unsqueeze(2), -1e9), dim=-1),
-      nan=0.0,
-  )
   err_q_g = (2.0 - 2.0 * (A_q2s_g * cos_sim_gnn).sum(dim=-1)).masked_fill(
-      ~M_q.unsqueeze(1), 0.0
+      ~M_q_err, 0.0
   )
   dist_q2s_g = (
       (err_q_g * W_q).sum(dim=-1)
@@ -178,12 +224,8 @@ def compute_cross_transformer_reconstruction_distance(
       else err_q_g.sum(dim=-1) / K_q_counts
   )
 
-  A_s2q_g = torch.nan_to_num(
-      F.softmax(scores_gnn.masked_fill(~M_q.unsqueeze(1).unsqueeze(3), -1e9), dim=-2),
-      nan=0.0,
-  )
   err_s_g = (2.0 - 2.0 * (A_s2q_g * cos_sim_gnn).sum(dim=-2)).masked_fill(
-      ~M_s.unsqueeze(0), 0.0
+      ~M_s_err, 0.0
   )
   dist_s2q_g = (
       (err_s_g * W_s).sum(dim=-1)
@@ -193,40 +235,33 @@ def compute_cross_transformer_reconstruction_distance(
   local_gnn_dist = 0.5 * (dist_q2s_g + dist_s2q_g)
 
   # 2. Blended Multimodal Set Reconstruction Distance
-  cos_sim = cos_sim_gnn
-  if use_late_app:
+  if not use_late_app:
+    local_recon_dist = local_gnn_dist
+  else:
     app_cos_sim = torch.einsum("qid, sjd -> qsij", X_q, X_s_app)
     blended_cos = (1.0 - w_recon) * cos_sim_gnn + w_recon * app_cos_sim
     cos_sim = torch.where(pair_active, blended_cos, cos_sim_gnn)
 
-  scores = cos_sim * 10.0
+    scores = cos_sim * 10.0
 
-  A_q2s = torch.nan_to_num(
-      F.softmax(scores.masked_fill(~M_s.unsqueeze(0).unsqueeze(2), -1e9), dim=-1),
-      nan=0.0,
-  )
-  err_q = (2.0 - 2.0 * (A_q2s * cos_sim).sum(dim=-1)).masked_fill(
-      ~M_q.unsqueeze(1), 0.0
-  )
-  dist_q2s = (
-      (err_q * W_q).sum(dim=-1)
-      if W_q is not None
-      else err_q.sum(dim=-1) / K_q_counts
-  )
+    A_q2s = torch.nan_to_num(
+        F.softmax(scores.masked_fill(~M_s.unsqueeze(0).unsqueeze(2), -1e9), dim=-1),
+        nan=0.0,
+    )
+    err_q = (2.0 - 2.0 * (A_q2s * cos_sim).sum(dim=-1)).masked_fill(
+        ~M_q_err, 0.0
+    )
+    dist_q2s = (err_q * W_q).sum(dim=-1)
 
-  A_s2q = torch.nan_to_num(
-      F.softmax(scores.masked_fill(~M_q.unsqueeze(1).unsqueeze(3), -1e9), dim=-2),
-      nan=0.0,
-  )
-  err_s = (2.0 - 2.0 * (A_s2q * cos_sim).sum(dim=-2)).masked_fill(
-      ~M_s.unsqueeze(0), 0.0
-  )
-  dist_s2q = (
-      (err_s * W_s).sum(dim=-1)
-      if W_s is not None
-      else err_s.sum(dim=-1) / K_s_counts
-  )
-  local_recon_dist = 0.5 * (dist_q2s + dist_s2q)
+    A_s2q = torch.nan_to_num(
+        F.softmax(scores.masked_fill(~M_q.unsqueeze(1).unsqueeze(3), -1e9), dim=-2),
+        nan=0.0,
+    )
+    err_s = (2.0 - 2.0 * (A_s2q * cos_sim).sum(dim=-2)).masked_fill(
+        ~M_s_err, 0.0
+    )
+    dist_s2q = (err_s * W_s).sum(dim=-1)
+    local_recon_dist = 0.5 * (dist_q2s + dist_s2q)
 
   if use_global_dist:
     mm_dist = 0.85 * local_recon_dist + 0.15 * global_dist
@@ -397,6 +432,8 @@ class GraphEncoder(nn.Module):
       use_edge_matching=False,
       edge_match_vis_mode="both",
       edge_match_diff_gamma=0.25,
+      use_pairwise_gmn=False,
+      pairwise_start_layer=1,
       app_feat_dim=0,
       app_mlp_dim=None,
       app_graph_dropout=0.35,
@@ -443,13 +480,16 @@ class GraphEncoder(nn.Module):
     self.use_edge_matching = bool(use_edge_matching)
     self.edge_match_vis_mode = str(edge_match_vis_mode).lower()
     self.edge_match_diff_gamma = float(edge_match_diff_gamma)
+    self.use_pairwise_gmn = bool(use_pairwise_gmn)
+    self.pairwise_start_layer = int(pairwise_start_layer)
     self.last_gnn_dist = None
 
     print(
         f"--> [GraphEncoder] edge_prop_mode={self.edge_prop_mode} | "
         f"center_vis_edge={self.center_vis_edge} | "
         f"use_global_dist={self.use_global_dist} | "
-        f"use_edge_matching={self.use_edge_matching}"
+        f"use_edge_matching={self.use_edge_matching} | "
+        f"use_pairwise_gmn={self.use_pairwise_gmn} (start={self.pairwise_start_layer})"
     )
 
     self.app_feat_dim = int(app_feat_dim)
@@ -566,6 +606,22 @@ class GraphEncoder(nn.Module):
       if self.use_app_recon_fusion:
         self.edge_match_vis_logit = nn.Parameter(torch.tensor(0.0))
 
+    if self.use_pairwise_gmn:
+      self.pair_match_mlps = nn.ModuleList(
+          [
+              nn.Sequential(
+                  nn.Linear(hidden_dim * 2, hidden_dim),
+                  nn.LayerNorm(hidden_dim),
+                  nn.ReLU(),
+                  nn.Linear(hidden_dim, hidden_dim),
+              )
+              for _ in range(num_layers)
+          ]
+      )
+      self.pair_match_alphas = nn.ParameterList(
+          [nn.Parameter(torch.zeros(1)) for _ in range(num_layers)]
+      )
+
     # 5. Visual Appearance Fusion Heads (All prefixed with `app_` for LR routing)
     needs_app_stem = (
         self.use_app_node_input
@@ -652,6 +708,29 @@ class GraphEncoder(nn.Module):
         else:
           self.edge_running_mean.lerp_(b_mean, 0.05)
     return e_edges - self.edge_running_mean
+
+  def _apply_pairwise_match(
+      self, h1, h2, batch1, batch2, N_query, N_support, layer_idx
+  ):
+    P = N_query * N_support
+    H_q, M_q = to_dense_batch(h1, batch1, batch_size=P)
+    H_s, M_s = to_dense_batch(h2, batch2, batch_size=P)
+    K_q, K_s, D = H_q.size(1), H_s.size(1), H_q.size(2)
+    H_q_4d = H_q.view(N_support, N_query, K_q, D).transpose(0, 1)
+    H_s_4d = H_s.view(N_query, N_support, K_s, D)
+    M_q_3d = M_q.view(N_support, N_query, K_q).transpose(0, 1)
+    M_s_3d = M_s.view(N_query, N_support, K_s)
+
+    _, A_q2s, A_s2q = _cross_graph_attention(
+        H_q_4d, H_s_4d, M_q_3d, M_s_3d, scale=10.0, paired=True
+    )
+    mu_q = torch.einsum("qsij, qsjd -> qsid", A_q2s, H_s_4d).transpose(0, 1).reshape(P, K_q, D)[M_q]
+    mu_s = torch.einsum("qsij, qsid -> qsjd", A_s2q, H_q_4d).reshape(P, K_s, D)[M_s]
+
+    gate = torch.tanh(self.pair_match_alphas[layer_idx])
+    h1 = h1 + gate * self.pair_match_mlps[layer_idx](torch.cat([h1, h1 - mu_q], dim=-1))
+    h2 = h2 + gate * self.pair_match_mlps[layer_idx](torch.cat([h2, h2 - mu_s], dim=-1))
+    return h1, h2
 
   def _update_edge_state(
       self, e, x, edge_index, batch, layer_idx, rev_idx=None, has_rev=None
@@ -924,7 +1003,19 @@ class GraphEncoder(nn.Module):
     edge_outputs1 = []
     edge_outputs2 = []
 
+    paired_active = False
     for i, layer in enumerate(self.layers):
+      if self.use_pairwise_gmn and not paired_active and i == self.pairwise_start_layer:
+        h1, edge_index1, e1, batch1, rev_idx1, has_rev1 = _expand_batch_graphs(
+            h1, edge_index1, e1, batch1, rev_idx1, has_rev1, N_query, N_support
+        )
+        h2, edge_index2, e2, batch2, rev_idx2, has_rev2 = _expand_batch_graphs(
+            h2, edge_index2, e2, batch2, rev_idx2, has_rev2, N_support, N_query
+        )
+        layer_outputs1 = [t.repeat(N_support, 1) for t in layer_outputs1]
+        layer_outputs2 = [t.repeat(N_query, 1) for t in layer_outputs2]
+        paired_active = True
+
       h1_in = h1
       h2_in = h2
 
@@ -949,6 +1040,11 @@ class GraphEncoder(nn.Module):
         h2 = F.dropout(h2, p=self.gnn_dropout, training=self.training)
       h1 = h1 + h1_in
       h2 = h2 + h2_in
+
+      if paired_active:
+        h1, h2 = self._apply_pairwise_match(
+            h1, h2, batch1, batch2, N_query, N_support, i
+        )
 
       if self.use_edge_co_update and (
           self.use_edge_readout or i < self.num_layers - 1
@@ -1020,6 +1116,7 @@ class GraphEncoder(nn.Module):
           app_running_mean=getattr(self, "app_running_mean", None),
           return_gnn_dist=True,
           use_global_dist=self.use_global_dist,
+          paired=paired_active,
       )
       if self.use_edge_matching:
         e1_c = (

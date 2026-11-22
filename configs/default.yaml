@@ -14,6 +14,8 @@ task:
   n_way: 5
   n_shot: 1
   n_query: 15
+  train_n_way: null             # Optional higher-way training (e.g. 6, 7, 10); null = n_way
+  train_n_query: null           # Optional train queries/class; null = n_query
   train_episodes: 500
   val_episodes: 600
   test_episodes: 10000
@@ -43,7 +45,9 @@ model:
   use_edge_matching: false      # GlueStick-style orientation-invariant branch matching head
   edge_match_vis_mode: "both"   # Multimodal edge visual mode: 'none' | 'endpoint' | 'both'
   edge_match_diff_gamma: 0.25   # Weight on directed appearance difference (v_v - v_u) in S_edge
-  
+  use_pairwise_gmn: false       # Strictly-inductive per-layer pairwise GMN cross-attention
+  pairwise_start_layer: 1       # First GINE layer (0-indexed) to expand pairs & cross-attend
+
   # --- Visual Hypercolumn Extraction Settings ---
   hc_layers: [2, 3, 4]          # ResNet stages to concat (1,120-D)
   hc_unfreeze_layers: [4]       # ResNet stages to fine-tune in Stage 2: [] (frozen), [4], [3, 4]

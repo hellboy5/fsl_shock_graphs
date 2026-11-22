@@ -64,12 +64,15 @@ def run_training(cfg, device):
 
   n_way, n_shot, n_query = cfg.task.n_way, cfg.task.n_shot, cfg.task.n_query
 
+  train_n_way = cfg.task.get('train_n_way', None) or n_way
+  train_n_query = cfg.task.get('train_n_query', None) or n_query
+
   train_sampler = EpisodicBatchSampler(
       train_set.labels,
       train_set.base_names,
-      n_way,
+      train_n_way,
       n_shot,
-      n_query,
+      train_n_query,
       cfg.task.train_episodes,
   )
   val_sampler = EpisodicBatchSampler(
@@ -175,7 +178,7 @@ def run_training(cfg, device):
         continue
       if 'vision_encoder' in name:
         vision_params.append(param)
-      elif 'app_' in name or 'edge_match_' in name:
+      elif 'app_' in name or 'edge_match_' in name or 'pair_match_' in name:
         matching_params.append(param)
       else:
         backbone_params.append(param)
@@ -218,6 +221,12 @@ def run_training(cfg, device):
       optimizer, T_max=cfg.training.epochs, eta_min=1e-6
   )
 
+  train_targets = (
+    torch.arange(train_n_way)
+    .repeat_interleave(train_n_query)
+    .long()
+    .to(device, non_blocking=True)
+  )
   targets = (
       torch.arange(n_way)
       .repeat_interleave(n_query)
@@ -251,13 +260,13 @@ def run_training(cfg, device):
           else None
       )
 
-      logits = model(img_batch, graph_batch, n_way, n_shot)
-      loss = criterion(logits, targets)
+      logits = model(img_batch, graph_batch, train_n_way, n_shot)
+      loss = criterion(logits, train_targets)
 
       # Dual-Loss Co-Training: Direct auxiliary supervision on the GNN branch
       gnn_logits = model.last_gnn_logits
       if co_train_alpha > 0.0 and gnn_logits is not None:
-        gnn_loss = criterion(gnn_logits, targets)
+        gnn_loss = criterion(gnn_logits, train_targets)
         loss = loss + co_train_alpha * gnn_loss
 
       loss.backward()
@@ -266,7 +275,7 @@ def run_training(cfg, device):
       optimizer.step()
 
       train_losses.append(loss.item())
-      train_accs.append(calculate_accuracy(logits, targets))
+      train_accs.append(calculate_accuracy(logits, train_targets))
 
     model.eval()
     val_accs, gnn_val_accs = [], []
