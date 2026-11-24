@@ -85,21 +85,14 @@ class MultimodalFewShotNetwork(nn.Module):
           use_input_mlp=cfg.model.use_input_mlp,
           use_jk=cfg.model.use_jk,
           use_reconstruction_dist=cfg.model.use_reconstruction_dist,
-          use_full_app_prop=cfg.model.use_full_app_prop,
-          use_center_norm=cfg.model.use_center_norm,
-          center_vis_edge=cfg.model.center_vis_edge,
           use_global_dist=cfg.model.use_global_dist,
-          use_edge_matching=cfg.model.get('use_edge_matching', False),
-          edge_match_vis_mode=cfg.model.get('edge_match_vis_mode', 'both'),
-          edge_match_diff_gamma=cfg.model.get('edge_match_diff_gamma', 0.25),
           use_pairwise_gmn=cfg.model.get('use_pairwise_gmn', False),
           pairwise_start_layer=cfg.model.get('pairwise_start_layer', 1),
           app_feat_dim=app_feat_dim,
           app_mlp_dim=cfg.model.app_mlp_dim,
           app_graph_dropout=cfg.model.app_graph_dropout,
           use_app_node_input=cfg.model.use_app_node_input,
-          use_app_edges=cfg.model.use_app_edges,
-          use_app_recon_fusion=cfg.model.use_app_recon_fusion,
+          use_app_edges=cfg.model.use_app_edges
       )
 
     # --- 3. Few-Shot Metric Head ---

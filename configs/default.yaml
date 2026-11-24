@@ -27,7 +27,7 @@ model:
   vision_checkpoint: "checkpoints/pretrained_resnet12/resnet12_deepemd_pretrain.pth"
   num_layers: 4
   graph_hidden_dim: 128
-  edge_prop_mode: "none"        # Temp sweep: 'none' | 'co_update' | 'gated_static' | 'gated_co_update' | 'nb_co_update' | 'nb_gated_co_update' | 'nb_gated_dual_jk'
+  edge_prop_mode: "nb_co_update" # Temp sweep: 'none' | 'co_update' | 'nb_co_update'
   node_feat_dim: 11
   edge_feat_dim: 14
   gnn_dropout: 0.1              # Feature dropout inside intermediate GINE layers & app_input_mlp
@@ -40,11 +40,7 @@ model:
   distance_metric: "cosine"     # Used when fsl_method == 'protonet'
   pretrain_cosine_scale: 10.0   # Stage 1 64-class cosine logit multiplier (scale * cos)
   gmn_dist_scale: 5.0           # Stage 2 GMN distance logit multiplier (-scale * dist)
-  center_vis_edge: true         # Subtract app_running_mean before vis_edge_cos in FullProp
   use_global_dist: true         # True: 0.85*local + 0.15*global | False: 1.00*local_recon_dist
-  use_edge_matching: false      # GlueStick-style orientation-invariant branch matching head
-  edge_match_vis_mode: "both"   # Multimodal edge visual mode: 'none' | 'endpoint' | 'both'
-  edge_match_diff_gamma: 0.25   # Weight on directed appearance difference (v_v - v_u) in S_edge
   use_pairwise_gmn: false       # Strictly-inductive per-layer pairwise GMN cross-attention
   pairwise_start_layer: 1       # First GINE layer (0-indexed) to expand pairs & cross-attend
 
@@ -58,9 +54,6 @@ model:
   app_graph_dropout: 0.35       # Whole-graph modality dropout on x_app during training
   use_app_node_input: true      # Option 1: Gated appearance residual on initial node features
   use_app_edges: true           # Option 2: Gated edge appearance contrast |a_u - a_v| on edges
-  use_app_recon_fusion: true    # Option 5: 75/25 appearance + GNN fusion in dist_recon
-  use_full_app_prop: false      # Propagate full 1,120-D x_app across GNN hops
-  use_center_norm: true         # Per-channel mean centering in dist_recon
 
 # Training Hyperparameters
 training:
