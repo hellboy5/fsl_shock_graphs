@@ -40,6 +40,10 @@ model:
   distance_metric: "cosine"     # Used when fsl_method == 'protonet'
   pretrain_cosine_scale: 10.0   # Stage 1 64-class cosine logit multiplier (scale * cos)
   gmn_dist_scale: 5.0           # Stage 2 GMN distance logit multiplier (-scale * dist)
+  cnn_dist_scale: 5.0           # Stage 3B CNN-C cosine distance scale
+  chamfer_dist_scale: 6.5       # Stage 3B ShockVis ChamferMax scale (eval_mm_v2 tau=6.55)
+  mm_cnn_weight: 0.43           # 3-way log-pool weight on CNN-C
+  mm_chamfer_weight: 0.25       # 3-way log-pool weight on ShockVis ChamferMax (0.0 = 2-way)
   use_global_dist: true         # True: 0.85*local + 0.15*global | False: 1.00*local_recon_dist
   use_pairwise_gmn: false       # Strictly-inductive per-layer pairwise GMN cross-attention
   pairwise_start_layer: 1       # First GINE layer (0-indexed) to expand pairs & cross-attend
