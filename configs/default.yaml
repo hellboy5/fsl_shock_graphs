@@ -47,6 +47,7 @@ model:
   use_global_dist: true         # True: 0.85*local + 0.15*global | False: 1.00*local_recon_dist
   use_pairwise_gmn: false       # Strictly-inductive per-layer pairwise GMN cross-attention
   pairwise_start_layer: 1       # First GINE layer (0-indexed) to expand pairs & cross-attend
+  gnn_center_mode: "ema"        # Options: 'ema' | 'per_vector' (Cross-Domain safe) | 'none'
 
   # --- Visual Hypercolumn Extraction Settings ---
   hc_layers: [2, 3, 4]          # ResNet stages to concat (1,120-D)
@@ -58,6 +59,23 @@ model:
   app_graph_dropout: 0.35       # Whole-graph modality dropout on x_app during training
   use_app_node_input: true      # Option 1: Gated appearance residual on initial node features
   use_app_edges: true           # Option 2: Gated edge appearance contrast |a_u - a_v| on edges
+
+# Pretrain Hyperparameters:
+pretrain:
+  use_base_image_sampler: true  # 1 random aug per unique base image per epoch
+  val_every: 10
+  label_smoothing: 0.0          # e.g. 0.1
+  use_ema: false                # Weight EMA (ModelEMA)
+  ema_decay: 0.995
+  use_supcon: false             # Supervised Contrastive loss with throwaway 2-layer MLP
+  supcon_weight: 0.5
+  supcon_temp: 0.1
+  supcon_k: 4                   # K unique images per class in each P x K batch
+  use_bdc: false                # Parameter-free 2nd-order BDC pooling (Stage 1 head only)
+  bdc_dim: 64                   # Projection dim before BDC (out = bdc_dim*(bdc_dim+1)//2)
+  distill_teacher_path: null    # Path to Gen-1 best_model.pth for Born-Again Self-Distillation
+  distill_alpha: 0.5            # Weight on KL term: (1-alpha)*CE + alpha*T^2*KL
+  distill_temp: 2.0             # Softmax temperature for distillation
 
 # Training Hyperparameters
 training:

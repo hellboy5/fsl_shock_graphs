@@ -103,6 +103,7 @@ class MultimodalFewShotNetwork(nn.Module):
           app_graph_dropout=cfg.model.app_graph_dropout,
           use_app_node_input=cfg.model.use_app_node_input,
           use_app_edges=cfg.model.use_app_edges,
+          gnn_center_mode=cfg.model.get("gnn_center_mode", "ema")
       )
 
     # --- 3. Few-Shot Metric Head ---

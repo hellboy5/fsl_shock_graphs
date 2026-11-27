@@ -163,6 +163,7 @@ class GraphEncoder(nn.Module):
       app_graph_dropout=0.35,
       use_app_node_input=True,
       use_app_edges=False,
+      gnn_center_mode="ema",
       **kwargs,
   ):
     super(GraphEncoder, self).__init__()
@@ -202,6 +203,7 @@ class GraphEncoder(nn.Module):
     self.use_app_edges = bool(use_app_edges) and self.app_feat_dim > 0
 
     self.out_dim = (hidden_dim * num_layers) if use_jk else hidden_dim
+    self.gnn_center_mode = str(gnn_center_mode).lower()
 
     # 1. Input Encoders (Node & Edge Projections)
     if use_input_mlp:
@@ -339,7 +341,12 @@ class GraphEncoder(nn.Module):
     return global_mean_pool(x_final, batch)
 
   def _center_gnn_nodes(self, h_nodes, batch):
-    if self.training and batch is not None and h_nodes.numel() > 0:
+    if self.gnn_center_mode == "none" or h_nodes.numel() == 0:
+      return h_nodes
+    if self.gnn_center_mode == "per_vector":
+      return h_nodes - h_nodes.mean(dim=-1, keepdim=True)
+    # Default: "ema" (100% backward-compatible)
+    if self.training and batch is not None:
       with torch.no_grad():
         g_means = global_mean_pool(h_nodes.detach(), batch)
         b_mean = g_means.mean(dim=0, keepdim=True)
@@ -349,7 +356,7 @@ class GraphEncoder(nn.Module):
         else:
           self.gnn_running_mean.lerp_(b_mean, 0.05)
     return h_nodes - self.gnn_running_mean
-
+  
   def _apply_pairwise_match(
       self, h1, h2, batch1, batch2, N_query, N_support, layer_idx
   ):
@@ -443,7 +450,7 @@ class GraphEncoder(nn.Module):
         torch.cat([a_mean, a_diff], dim=-1)
     )
 
-  def forward(self, data):
+  def forward(self, data, return_nodes=False):
     x, edge_index, edge_attr, batch = (
         data.x,
         data.edge_index,
@@ -493,7 +500,10 @@ class GraphEncoder(nn.Module):
 
     x_final = torch.cat(layer_outputs, dim=-1) if self.use_jk else x
     x_final = self._center_gnn_nodes(x_final, batch)
-    return self._apply_pooling(x_final, batch)
+    pooled = self._apply_pooling(x_final, batch)
+    if return_nodes:
+      return pooled, x_final
+    return pooled
 
   def forward_gmn(self, g1, g2):
     x1, edge_index1, edge_attr1 = g1.x, g1.edge_index, g1.edge_attr
