@@ -35,6 +35,9 @@ def run_evaluation(cfg, device):
       checkpoint_path, map_location=device, weights_only=False
   )
   train_cfg = checkpoint['cfg']
+  eval_fsl_method = cfg.model.get('eval_fsl_method', None)
+  if eval_fsl_method:
+    train_cfg.model.fsl_method = eval_fsl_method
 
   print(
       f"Loaded checkpoint from Epoch {checkpoint['epoch']} (Original Val Acc:"
