@@ -287,6 +287,33 @@ def validate_few_shot(
   return mean_acc, ci
 
 
+def _dkd_loss(logits_s, logits_t, targets, alpha=1.0, beta=8.0, temp=4.0):
+  """Decoupled Knowledge Distillation (Zhao et al., CVPR 2022)."""
+  gt_mask = torch.zeros_like(logits_s, dtype=torch.bool).scatter_(
+      1, targets.unsqueeze(1), True
+  )
+  other_mask = ~gt_mask
+
+  pred_s = F.softmax(logits_s / temp, dim=1)
+  pred_t = F.softmax(logits_t / temp, dim=1)
+
+  p_s_cat = torch.cat(
+      [(pred_s * gt_mask).sum(1, keepdim=True), (pred_s * other_mask).sum(1, keepdim=True)],
+      dim=1,
+  ).clamp(min=1e-7)
+  p_t_cat = torch.cat(
+      [(pred_t * gt_mask).sum(1, keepdim=True), (pred_t * other_mask).sum(1, keepdim=True)],
+      dim=1,
+  ).clamp(min=1e-7)
+  tckd = F.kl_div(p_s_cat.log(), p_t_cat, reduction="batchmean") * (temp ** 2)
+
+  log_pred_s_n = F.log_softmax(logits_s / temp - 1000.0 * gt_mask.float(), dim=1)
+  pred_t_n = F.softmax(logits_t / temp - 1000.0 * gt_mask.float(), dim=1)
+  nckd = F.kl_div(log_pred_s_n, pred_t_n, reduction="batchmean") * (temp ** 2)
+
+  return alpha * tckd + beta * nckd
+
+
 def run_pretraining(cfg, device):
   cfg.model.fsl_method = "protonet"
   p_cfg = cfg.get("pretrain", {})
@@ -379,11 +406,14 @@ def run_pretraining(cfg, device):
       else None
   )
 
-  # Optional Born-Again Self-Distillation (BAN) Teacher
+  # Optional Born-Again Self-Distillation (BAN / DKD / CosFeat) Teacher
   teacher = None
   distill_path = p_cfg.get("distill_teacher_path", None)
+  distill_mode = str(p_cfg.get("distill_mode", "kl")).lower()
   distill_alpha = float(p_cfg.get("distill_alpha", 0.5))
   distill_temp = float(p_cfg.get("distill_temp", 2.0))
+  distill_dkd_beta = float(p_cfg.get("distill_dkd_beta", 8.0))
+  distill_feat_weight = float(p_cfg.get("distill_feat_weight", 0.5))
   if distill_path:
     t_ckpt = torch.load(distill_path, map_location="cpu", weights_only=False)
     t_cfg = t_ckpt.get("cfg", cfg)
@@ -405,7 +435,7 @@ def run_pretraining(cfg, device):
       p.requires_grad = False
     print(
         f"--> [BAN Self-Distillation] Loaded frozen teacher from {distill_path} "
-        f"(alpha={distill_alpha}, T={distill_temp})"
+        f"(mode={distill_mode}, alpha={distill_alpha}, T={distill_temp})"
     )
 
   lr = float(cfg.training.lr)
@@ -434,7 +464,7 @@ def run_pretraining(cfg, device):
   )
   print(
       f"  LS={label_smoothing} | EMA={model_ema is not None} | SupCon={use_supcon} | "
-      f"BDC={model.use_bdc} | BAN={teacher is not None}"
+      f"BDC={model.use_bdc} | BAN={teacher is not None} ({distill_mode if teacher is not None else 'off'})"
   )
   print("=" * 80)
 
@@ -451,18 +481,28 @@ def run_pretraining(cfg, device):
         graphs = _attach_hypercolumns(vision_encoder, vision_batch, graphs)
 
       optimizer.zero_grad(set_to_none=True)
-      logits, _, z_con = model(graphs)
+      logits, z_pool, z_con = model(graphs)
       ce_loss = criterion(logits, targets)
 
       if teacher is not None:
         with torch.no_grad():
-          t_logits, _, _ = teacher(graphs)
-        kl_loss = F.kl_div(
-            F.log_softmax(logits / distill_temp, dim=-1),
-            F.softmax(t_logits / distill_temp, dim=-1),
-            reduction="batchmean",
-        ) * (distill_temp ** 2)
-        loss = (1.0 - distill_alpha) * ce_loss + distill_alpha * kl_loss
+          t_logits, t_z_pool, _ = teacher(graphs)
+        if distill_mode == "dkd":
+          kd_loss = _dkd_loss(
+              logits, t_logits, targets,
+              alpha=1.0, beta=distill_dkd_beta, temp=distill_temp,
+          )
+          loss = (1.0 - distill_alpha) * ce_loss + distill_alpha * kd_loss
+        else:
+          kl_loss = F.kl_div(
+              F.log_softmax(logits / distill_temp, dim=-1),
+              F.softmax(t_logits / distill_temp, dim=-1),
+              reduction="batchmean",
+          ) * (distill_temp ** 2)
+          loss = (1.0 - distill_alpha) * ce_loss + distill_alpha * kl_loss
+          if distill_mode == "kl_feat":
+            feat_loss = (1.0 - F.cosine_similarity(z_pool, t_z_pool, dim=-1)).mean()
+            loss = loss + distill_feat_weight * feat_loss
       else:
         loss = ce_loss
 

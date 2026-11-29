@@ -74,9 +74,12 @@ pretrain:
   use_bdc: false                # Parameter-free 2nd-order BDC pooling (Stage 1 head only)
   bdc_dim: 64                   # Projection dim before BDC (out = bdc_dim*(bdc_dim+1)//2)
   distill_teacher_path: null    # Path to Gen-1 best_model.pth for Born-Again Self-Distillation
-  distill_alpha: 0.5            # Weight on KL term: (1-alpha)*CE + alpha*T^2*KL
+  distill_mode: "kl"            # Options: 'kl' | 'dkd' | 'kl_feat'
+  distill_alpha: 0.5            # Weight on distillation term: (1-alpha)*CE + alpha*Distill
   distill_temp: 2.0             # Softmax temperature for distillation
-
+  distill_dkd_beta: 8.0         # Non-target-class weight (beta) for DKD
+  distill_feat_weight: 0.5      # Weight on cosine feature loss for 'kl_feat'
+  
 # Training Hyperparameters
 training:
   epochs: 10                    # Stage 2 default (pass training.epochs=60 for Stage 1 'pretrain')
