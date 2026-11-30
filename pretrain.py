@@ -157,6 +157,9 @@ class GraphClassificationModel(nn.Module):
     p_cfg = cfg.get("pretrain", {})
     self.use_bdc = bool(p_cfg.get("use_bdc", False))
     self.use_supcon = bool(p_cfg.get("use_supcon", False))
+    self.use_mae = bool(p_cfg.get("use_mae", False))
+    self.mae_mask_ratio = float(p_cfg.get("mae_mask_ratio", 0.20))
+    self.mae_gamma = float(p_cfg.get("mae_gamma", 2.0))
 
     self.encoder = GraphEncoder(
         node_feat_dim=cfg.model.node_feat_dim,
@@ -201,14 +204,46 @@ class GraphClassificationModel(nn.Module):
     else:
       self.supcon_proj = None
 
+    # Throwaway GraphMAE mask token + 2-layer MLP decoder (0 test-time params)
+    if self.use_mae:
+      node_dim = int(cfg.model.node_feat_dim)
+      self.mae_mask_token = nn.Parameter(torch.zeros(1, node_dim))
+      nn.init.normal_(self.mae_mask_token, std=0.02)
+      self.mae_decoder = nn.Sequential(
+          nn.Linear(self.encoder.out_dim, self.encoder.out_dim),
+          nn.ReLU(),
+          nn.Linear(self.encoder.out_dim, node_dim),
+      )
+    else:
+      self.mae_mask_token = None
+      self.mae_decoder = None
+
   def forward(self, graph_batch):
-    z_pool, h_nodes = self.encoder(graph_batch, return_nodes=True)
+    mae_loss = None
+    if self.use_mae and self.training and self.mae_mask_ratio > 0.0:
+      x_orig = graph_batch.x
+      mask = torch.rand(x_orig.size(0), device=x_orig.device) < self.mae_mask_ratio
+      if mask.any():
+        x_masked = x_orig.clone()
+        x_masked[mask] = self.mae_mask_token.expand(int(mask.sum().item()), -1).type_as(x_masked)
+        graph_batch.x = x_masked
+        z_pool, h_nodes = self.encoder(graph_batch, return_nodes=True)
+        graph_batch.x = x_orig
+        x_pred = self.mae_decoder(h_nodes[mask])
+        cos_sim = F.cosine_similarity(x_pred, x_orig[mask], dim=-1)
+        mae_loss = ((1.0 - cos_sim).clamp(min=0.0) ** self.mae_gamma).mean()
+      else:
+        z_pool, h_nodes = self.encoder(graph_batch, return_nodes=True)
+        mae_loss = h_nodes.sum() * 0.0
+    else:
+      z_pool, h_nodes = self.encoder(graph_batch, return_nodes=True)
+
     cls_feat = (
         self.bdc_pool(h_nodes, graph_batch.batch) if self.use_bdc else z_pool
     )
     logits = self.classifier(cls_feat)
     z_con = self.supcon_proj(z_pool) if self.use_supcon else None
-    return logits, z_pool, z_con
+    return logits, z_pool, z_con, mae_loss
 
 
 def _build_frozen_vision_encoder(cfg, device):
@@ -453,6 +488,7 @@ def run_pretraining(cfg, device):
       else None
   )
   supcon_weight = float(p_cfg.get("supcon_weight", 0.5))
+  mae_weight = float(p_cfg.get("mae_weight", 0.25))
 
   best_val_acc = 0.0
   ckpt_path = os.path.join(save_dir, "checkpoints", "best_model.pth")
@@ -464,7 +500,8 @@ def run_pretraining(cfg, device):
   )
   print(
       f"  LS={label_smoothing} | EMA={model_ema is not None} | SupCon={use_supcon} | "
-      f"BDC={model.use_bdc} | BAN={teacher is not None} ({distill_mode if teacher is not None else 'off'})"
+      f"BDC={model.use_bdc} | MAE={model.use_mae} (m={model.mae_mask_ratio}, w={mae_weight}) | "
+      f"BAN={teacher is not None} ({distill_mode if teacher is not None else 'off'})"
   )
   print("=" * 80)
 
@@ -481,12 +518,12 @@ def run_pretraining(cfg, device):
         graphs = _attach_hypercolumns(vision_encoder, vision_batch, graphs)
 
       optimizer.zero_grad(set_to_none=True)
-      logits, z_pool, z_con = model(graphs)
+      logits, z_pool, z_con, mae_loss = model(graphs)
       ce_loss = criterion(logits, targets)
 
       if teacher is not None:
         with torch.no_grad():
-          t_logits, t_z_pool, _ = teacher(graphs)
+          t_logits, t_z_pool, _, _ = teacher(graphs)
         if distill_mode == "dkd":
           kd_loss = _dkd_loss(
               logits, t_logits, targets,
@@ -505,6 +542,9 @@ def run_pretraining(cfg, device):
             loss = loss + distill_feat_weight * feat_loss
       else:
         loss = ce_loss
+
+      if mae_loss is not None:
+        loss = loss + mae_weight * mae_loss
 
       if supcon_criterion is not None and z_con is not None:
         loss = loss + supcon_weight * supcon_criterion(z_con, targets)

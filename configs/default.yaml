@@ -79,7 +79,11 @@ pretrain:
   distill_temp: 2.0             # Softmax temperature for distillation
   distill_dkd_beta: 8.0         # Non-target-class weight (beta) for DKD
   distill_feat_weight: 0.5      # Weight on cosine feature loss for 'kl_feat'
-  
+  use_mae: false                # GraphMAE masked node reconstruction (0 test-time params)
+  mae_mask_ratio: 0.20          # Fraction of shock nodes masked per batch
+  mae_weight: 0.25              # Weight on scaled cosine reconstruction loss
+  mae_gamma: 2.0                # Focal exponent gamma in (1 - cos)^gamma
+
 # Training Hyperparameters
 training:
   epochs: 10                    # Stage 2 default (pass training.epochs=60 for Stage 1 'pretrain')
