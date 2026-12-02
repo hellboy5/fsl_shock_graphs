@@ -64,8 +64,8 @@ def run_training(cfg, device):
 
   n_way, n_shot, n_query = cfg.task.n_way, cfg.task.n_shot, cfg.task.n_query
 
-  train_n_way = cfg.task.get('train_n_way', None) or n_way
-  train_n_query = cfg.task.get('train_n_query', None) or n_query
+  train_n_way = cfg.task.train_n_way or n_way
+  train_n_query = cfg.task.train_n_query or n_query
 
   train_sampler = EpisodicBatchSampler(
       train_set.labels,

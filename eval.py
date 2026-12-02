@@ -17,38 +17,34 @@ def compute_confidence_interval(data):
 
 
 def run_evaluation(cfg, device):
-  checkpoint_path = getattr(cfg, 'checkpoint_path', None)
-  if not checkpoint_path:
+  if not cfg.checkpoint_path:
     raise ValueError(
-        'No checkpoint_path specified! Pass checkpoint_path=... on the command'
-        ' line.'
+        'No checkpoint_path specified! Pass checkpoint_path=... on the command line.'
     )
 
   eval_n_way = cfg.task.n_way
   eval_n_shot = cfg.task.n_shot
   eval_n_query = cfg.task.n_query
-  eval_episodes = int(getattr(cfg.task, 'test_episodes', 10000))
-  num_workers = int(getattr(cfg.training, 'num_workers', 4))
+  eval_episodes = int(cfg.task.test_episodes)
+  num_workers = int(cfg.training.num_workers)
 
   # 1. Load Checkpoint
   checkpoint = torch.load(
-      checkpoint_path, map_location=device, weights_only=False
+      cfg.checkpoint_path, map_location=device, weights_only=False
   )
   train_cfg = checkpoint['cfg']
-  eval_fsl_method = cfg.model.get('eval_fsl_method', None)
-  if eval_fsl_method:
-    train_cfg.model.fsl_method = eval_fsl_method
+  if 'eval_fsl_method' in cfg.model and cfg.model.eval_fsl_method:
+    train_cfg.model.fsl_method = cfg.model.eval_fsl_method
 
   print(
       f"Loaded checkpoint from Epoch {checkpoint['epoch']} (Original Val Acc:"
       f" {checkpoint['best_val_acc']:.2f}%)"
   )
   print(
-      f'Evaluating on {eval_n_way}-Way {eval_n_shot}-Shot ({eval_episodes}'
-      ' episodes)'
+      f'Evaluating on {eval_n_way}-Way {eval_n_shot}-Shot ({eval_episodes} episodes)'
   )
 
-  # 2. Setup Test Data (Using deterministic test transforms)
+  # 2. Setup Test Data
   test_set = MultimodalFSLDataset(
       cfg.dataset,
       modality=train_cfg.model.modality,
@@ -79,7 +75,7 @@ def run_evaluation(cfg, device):
       generator=g,
   )
 
-  # 3. Setup Model (Built with train_cfg to match weights; strict=False ignores legacy buffers)
+  # 3. Setup Model (strict=False ignores legacy EMA buffers from Wave-1 checkpoints)
   model = MultimodalFewShotNetwork(train_cfg).to(device)
   model.load_state_dict(checkpoint['model_state_dict'], strict=False)
   model.eval()
@@ -103,8 +99,7 @@ def run_evaluation(cfg, device):
       graph_batch = batch['graph'].to(device, non_blocking=True)
 
       logits = model(img_batch, graph_batch, eval_n_way, eval_n_shot)
-      acc = calculate_accuracy(logits, targets)
-      test_accs.append(acc)
+      test_accs.append(calculate_accuracy(logits, targets))
 
   mean, ci = compute_confidence_interval(test_accs)
   print(f'\nFinal Test Results: {mean:.2f}% ± {ci:.2f}%\n')

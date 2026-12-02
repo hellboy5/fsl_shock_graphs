@@ -3,7 +3,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch_geometric.data import Batch
-from torch_geometric.nn import global_mean_pool
 from torch_geometric.utils import to_dense_batch
 
 from models.encoders.cnn_encoder import VisionEncoder
@@ -12,12 +11,7 @@ from models.heads import FewShotClassifier
 
 
 class MultimodalFewShotNetwork(nn.Module):
-  """Top-level Few-Shot Network for Shock Graphs & Visual Hypercolumns.
-
-  Supports:
-  - Stage 2/3B Decoupled 3-Way Multimodal GMN (fsl_method='gmn')
-  - Stage 1 / Unimodal ProtoNet evaluation (fsl_method='protonet')
-  """
+  """Top-level Few-Shot Network for Shock Graphs & Visual Hypercolumns."""
 
   def __init__(self, cfg):
     super().__init__()
@@ -27,24 +21,22 @@ class MultimodalFewShotNetwork(nn.Module):
     self.last_gnn_logits = None
 
     # --- 1. Vision Pathway ---
-    self.hc_unfreeze_layers = [
-        int(s) for s in cfg.model.hc_unfreeze_layers
-    ]
+    self.hc_unfreeze_layers = [int(s) for s in cfg.model.hc_unfreeze_layers]
     if self.modality in ['vision', 'multimodal']:
       self.vision_encoder = VisionEncoder(
           drop_rate=cfg.model.gnn_dropout,
           hc_layers=cfg.model.hc_layers,
           hc_radius_mode=cfg.model.hc_radius_mode,
       )
-      v_ckpt = cfg.model.vision_checkpoint
-      if v_ckpt:
+      if cfg.model.vision_checkpoint:
         self.load_checkpoint(
-            self.vision_encoder.cnn, v_ckpt, 'vision_encoder.cnn'
+            self.vision_encoder.cnn, cfg.model.vision_checkpoint, 'vision_encoder.cnn'
         )
+      self.vision_encoder.eval()
+      for p in self.vision_encoder.parameters():
+        p.requires_grad = False
+
       if len(self.hc_unfreeze_layers) > 0:
-        self.vision_encoder.eval()
-        for p in self.vision_encoder.parameters():
-          p.requires_grad = False
         stage_blocks = {
             1: self.vision_encoder.cnn.layer1,
             2: self.vision_encoder.cnn.layer2,
@@ -59,59 +51,40 @@ class MultimodalFewShotNetwork(nn.Module):
                 p.requires_grad = True
                 unfrozen_cnt += 1
         print(
-            f'--> [MultimodalNetwork] Vision BN frozen; unfroze {unfrozen_cnt} Conv2d tensors in stages {self.hc_unfreeze_layers}.'
+            f'--> [MultimodalNetwork] Vision BN frozen; unfroze {unfrozen_cnt} '
+            f'Conv2d tensors in stages {self.hc_unfreeze_layers}.'
         )
       else:
-        self.vision_encoder.eval()
-        for p in self.vision_encoder.parameters():
-          p.requires_grad = False
         print('--> [MultimodalNetwork] Vision encoder frozen.')
-
-      # Zero-parameter EMA mean centering for global CNN-C & local ShockVis ChamferMax
-      self.register_buffer('cnn_running_mean', torch.zeros(1, 640))
-      self.register_buffer('cnn_mean_init', torch.tensor(False))
-      self.register_buffer(
-          'app_running_mean', torch.zeros(1, self.vision_encoder.hc_out_dim)
-      )
-      self.register_buffer('app_mean_init', torch.tensor(False))
 
     # --- 2. Graph / GMN Pathway ---
     if self.modality in ['graph', 'multimodal']:
-      g_hidden_dim = cfg.model.graph_hidden_dim
       app_feat_dim = (
           self.vision_encoder.hc_out_dim if self.modality == 'multimodal' else 0
       )
-
       self.graph_encoder = GraphEncoder(
           node_feat_dim=cfg.model.node_feat_dim,
           edge_feat_dim=cfg.model.edge_feat_dim,
-          hidden_dim=g_hidden_dim,
+          hidden_dim=cfg.model.graph_hidden_dim,
           edge_prop_mode=cfg.model.edge_prop_mode,
           num_layers=cfg.model.num_layers,
           gnn_dropout=cfg.model.gnn_dropout,
-          norm_type=cfg.model.norm_type,
-          pooling_method=cfg.model.pooling_method,
-          train_eps=cfg.model.train_eps,
-          use_input_mlp=cfg.model.use_input_mlp,
-          use_jk=cfg.model.use_jk,
-          use_reconstruction_dist=cfg.model.use_reconstruction_dist,
           use_global_dist=cfg.model.use_global_dist,
-          use_pairwise_gmn=cfg.model.get('use_pairwise_gmn', False),
-          pairwise_start_layer=cfg.model.get('pairwise_start_layer', 1),
+          use_pairwise_gmn=cfg.model.use_pairwise_gmn,
+          pairwise_start_layer=cfg.model.pairwise_start_layer,
           app_feat_dim=app_feat_dim,
           app_mlp_dim=cfg.model.app_mlp_dim,
           app_graph_dropout=cfg.model.app_graph_dropout,
           use_app_node_input=cfg.model.use_app_node_input,
           use_app_edges=cfg.model.use_app_edges,
-          gnn_center_mode=cfg.model.get("gnn_center_mode", "ema")
       )
 
     # --- 3. Few-Shot Metric Head ---
     self.scale = float(cfg.model.gmn_dist_scale)
-    self.cnn_scale = float(cfg.model.get('cnn_dist_scale', self.scale))
-    self.chamfer_scale = float(cfg.model.get('chamfer_dist_scale', 6.5))
-    self.mm_cnn_weight = float(cfg.model.get('mm_cnn_weight', 0.43))
-    self.mm_chamfer_weight = float(cfg.model.get('mm_chamfer_weight', 0.25))
+    self.cnn_scale = float(cfg.model.cnn_dist_scale)
+    self.chamfer_scale = float(cfg.model.chamfer_dist_scale)
+    self.mm_cnn_weight = float(cfg.model.mm_cnn_weight)
+    self.mm_chamfer_weight = float(cfg.model.mm_chamfer_weight)
 
     if self.fsl_method == 'gmn':
       if self.modality not in ['graph', 'multimodal']:
@@ -124,7 +97,7 @@ class MultimodalFewShotNetwork(nn.Module):
 
     self.classifier = FewShotClassifier(
         method=classifier_method,
-        distance=cfg.model.distance_metric,
+        distance='cosine',
         scale=self.scale,
     )
 
@@ -136,9 +109,7 @@ class MultimodalFewShotNetwork(nn.Module):
     return self
 
   def load_checkpoint(self, module, path, target_name):
-    print(
-        f'--> [MultimodalNetwork] Loading {target_name} weights from: {path}'
-    )
+    print(f'--> [MultimodalNetwork] Loading {target_name} weights from: {path}')
     ckpt = torch.load(path, map_location='cpu', weights_only=False)
     state = ckpt
     if isinstance(ckpt, dict):
@@ -148,25 +119,14 @@ class MultimodalFewShotNetwork(nn.Module):
           break
 
     prefixes = (
-        f'{target_name}.',
-        'vision_encoder.cnn.',
-        'vision_encoder.',
-        'graph_encoder.',
-        'feature_extractor.',
-        'model.',
-        'module.',
-        'encoder.',
-        'features.',
-        'cnn.',
-        'backbone.',
+        f'{target_name}.', 'vision_encoder.cnn.', 'vision_encoder.',
+        'graph_encoder.', 'feature_extractor.', 'model.', 'module.',
+        'encoder.', 'features.', 'cnn.', 'backbone.',
     )
 
     raw_clean = {}
     for k, v in state.items():
-      if any(
-          skip in k
-          for skip in ('classifier', 'fc', 'linear', 'num_batches_tracked')
-      ):
+      if any(skip in k for skip in ('classifier', 'fc', 'linear', 'num_batches_tracked')):
         continue
       clean_k = k
       changed = True
@@ -174,28 +134,21 @@ class MultimodalFewShotNetwork(nn.Module):
         changed = False
         for prefix in prefixes:
           if clean_k.startswith(prefix):
-            clean_k = clean_k[len(prefix) :]
+            clean_k = clean_k[len(prefix):]
             changed = True
       raw_clean[clean_k] = v
 
     target_dict = {
-        k: v
-        for k, v in module.state_dict().items()
-        if 'num_batches_tracked' not in k
+        k: v for k, v in module.state_dict().items() if 'num_batches_tracked' not in k
     }
 
     matched = {}
-    # Pass 1: Direct key-name match
     for clean_k, v in raw_clean.items():
       if clean_k in target_dict and v.shape == target_dict[clean_k].shape:
         matched[clean_k] = v
-      elif (
-          f'cnn.{clean_k}' in target_dict
-          and v.shape == target_dict[f'cnn.{clean_k}'].shape
-      ):
+      elif f'cnn.{clean_k}' in target_dict and v.shape == target_dict[f'cnn.{clean_k}'].shape:
         matched[f'cnn.{clean_k}'] = v
 
-    # Pass 2: Ordered tensor shape match fallback
     if len(matched) < len(target_dict):
       raw_vals = list(raw_clean.values())
       tgt_keys = list(target_dict.keys())
@@ -211,33 +164,15 @@ class MultimodalFewShotNetwork(nn.Module):
         f' layers for {target_name}.'
     )
 
-  def _center_cnn_features(self, v_feat):
-    if self.training and v_feat.numel() > 0:
-      with torch.no_grad():
-        b_mean = v_feat.detach().mean(dim=0, keepdim=True)
-        if not bool(self.cnn_mean_init.item()):
-          self.cnn_running_mean.copy_(b_mean)
-          self.cnn_mean_init.fill_(True)
-        else:
-          self.cnn_running_mean.lerp_(b_mean, 0.05)
-    return v_feat - self.cnn_running_mean
-
-  def _center_app_features(self, x_app, batch):
-    if self.training and batch is not None and x_app.numel() > 0:
-      with torch.no_grad():
-        g_means = global_mean_pool(x_app.detach(), batch)
-        b_mean = g_means.mean(dim=0, keepdim=True)
-        if not bool(self.app_mean_init.item()):
-          self.app_running_mean.copy_(b_mean)
-          self.app_mean_init.fill_(True)
-        else:
-          self.app_running_mean.lerp_(b_mean, 0.05)
-    return x_app - self.app_running_mean
+  @staticmethod
+  def _per_vector_center(x):
+    """Stateless, cross-domain-safe per-vector channel centering."""
+    return x - x.mean(dim=-1, keepdim=True)
 
   def _compute_chamfer_max_dist(self, batch_q, batch_s, n_query, n_support):
     """Bidirectional Top-1 ChamferMax cosine distance on centered shock hypercolumns."""
-    x_q_c = self._center_app_features(batch_q.x_app, batch_q.batch)
-    x_s_c = self._center_app_features(batch_s.x_app, batch_s.batch)
+    x_q_c = self._per_vector_center(batch_q.x_app)
+    x_s_c = self._per_vector_center(batch_s.x_app)
     X_q, M_q = to_dense_batch(x_q_c, batch_q.batch, batch_size=n_query)
     X_s, M_s = to_dense_batch(x_s_c, batch_s.batch, batch_size=n_support)
 
@@ -259,23 +194,19 @@ class MultimodalFewShotNetwork(nn.Module):
     need_grad = len(self.hc_unfreeze_layers) > 0
     with torch.set_grad_enabled(need_grad and self.training):
       x_app = self.vision_encoder.extract_hypercolumns(
-          vision_batch,
-          graph_batch.pos_xyr,
-          graph_batch.batch,
+          vision_batch, graph_batch.pos_xyr, graph_batch.batch
       )
 
     graph_batch.x_app = x_app
     if hasattr(graph_batch, '_slice_dict') and 'x' in graph_batch._slice_dict:
       graph_batch._slice_dict['x_app'] = graph_batch._slice_dict['x'].clone()
-      graph_batch._inc_dict['x_app'] = torch.zeros_like(
-          graph_batch._inc_dict['x']
-      )
+      graph_batch._inc_dict['x_app'] = torch.zeros_like(graph_batch._inc_dict['x'])
     return graph_batch
 
   def extract_fused_features(self, vision_batch, graph_batch):
     """Extracts feature embeddings for unimodal/multimodal ProtoNet evaluation."""
     if self.modality == 'vision':
-      return self.vision_encoder(vision_batch)
+      return self._per_vector_center(self.vision_encoder(vision_batch))
     if self.modality == 'multimodal':
       graph_batch = self.attach_node_hypercolumns(vision_batch, graph_batch)
     return self.graph_encoder(graph_batch)
@@ -288,7 +219,6 @@ class MultimodalFewShotNetwork(nn.Module):
 
       num_support = n_way * k_shot
       graph_list = graph_batch.to_data_list()
-
       device = graph_batch.x.device
       batch_s = Batch.from_data_list(graph_list[:num_support]).to(device)
       batch_q = Batch.from_data_list(graph_list[num_support:]).to(device)
@@ -302,11 +232,9 @@ class MultimodalFewShotNetwork(nn.Module):
         need_grad = len(self.hc_unfreeze_layers) > 0
         with torch.set_grad_enabled(need_grad and self.training):
           v_feat = self.vision_encoder(vision_batch)
-        v_feat = self._center_cnn_features(v_feat)
-        v_s = v_feat[:num_support].view(n_way, k_shot, -1).mean(dim=1)
-        v_q = v_feat[num_support:]
-        v_s = F.normalize(v_s, p=2, dim=-1)
-        v_q = F.normalize(v_q, p=2, dim=-1)
+        v_feat = self._per_vector_center(v_feat)
+        v_s = F.normalize(v_feat[:num_support].view(n_way, k_shot, -1).mean(dim=1), p=2, dim=-1)
+        v_q = F.normalize(v_feat[num_support:], p=2, dim=-1)
         cnn_dist = 2.0 - 2.0 * torch.matmul(v_q, v_s.t())
         cnn_logits = -self.cnn_scale * cnn_dist
 
@@ -330,10 +258,8 @@ class MultimodalFewShotNetwork(nn.Module):
       self.last_gnn_logits = None
       return gnn_logits
 
-    # --- Standard ProtoNet / Matching Siamese Branch ---
+    # --- Standard ProtoNet Branch ---
     self.last_gnn_logits = None
     features = self.extract_fused_features(vision_batch, graph_batch)
     k_total = n_way * k_shot
-    support_features = features[:k_total]
-    query_features = features[k_total:]
-    return self.classifier(support_features, query_features, n_way, k_shot)
+    return self.classifier(features[:k_total], features[k_total:], n_way, k_shot)

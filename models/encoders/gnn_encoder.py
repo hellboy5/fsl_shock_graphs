@@ -2,12 +2,12 @@
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
-from torch_geometric.nn import GINEConv, GlobalAttention, GraphNorm, global_mean_pool
+from torch_geometric.nn import GINEConv, GraphNorm, global_mean_pool
 from torch_geometric.utils import degree, scatter, to_dense_batch
 
 
 def _build_rev_edge_index(edge_index, num_nodes):
-  """Finds reverse edge indices (v -> u) for each directed edge (u -> v) without ordering assumptions."""
+  """Finds reverse edge indices (v -> u) for each directed edge (u -> v)."""
   if edge_index.numel() == 0 or num_nodes <= 0:
     return None, None
   src, dst = edge_index[0].long(), edge_index[1].long()
@@ -48,7 +48,7 @@ def _cross_graph_attention(H_q, H_s, M_q, M_s, scale=10.0, paired=False):
 def _expand_batch_graphs(
     x, edge_index, edge_attr, batch, rev_idx, has_rev, num_graphs, repeat_count
 ):
-  """Expands a PyG batch into (N_query * N_support) isolated pairs with strictly sorted batch indices."""
+  """Expands a PyG batch into (N_query * N_support) isolated pairs."""
   dev = x.device
   N, E = x.size(0), edge_index.size(1)
   x_p = x.repeat(repeat_count, 1)
@@ -137,7 +137,7 @@ def compute_cross_transformer_reconstruction_distance(
 
 
 class GraphEncoder(nn.Module):
-  """GINE Backbone with Dynamic Non-Backtracking Edge Propagation & Set-to-Set Matching."""
+  """4L GINE Backbone with Non-Backtracking Edge Propagation, per_vector Centering & Set Matching."""
 
   VALID_EDGE_MODES = ("none", "co_update", "nb_co_update")
 
@@ -149,12 +149,6 @@ class GraphEncoder(nn.Module):
       edge_prop_mode="nb_co_update",
       num_layers=4,
       gnn_dropout=0.1,
-      norm_type="graph",
-      pooling_method="mean",
-      train_eps=True,
-      use_input_mlp=True,
-      use_jk=True,
-      use_reconstruction_dist=True,
       use_global_dist=True,
       use_pairwise_gmn=False,
       pairwise_start_layer=1,
@@ -163,36 +157,20 @@ class GraphEncoder(nn.Module):
       app_graph_dropout=0.35,
       use_app_node_input=True,
       use_app_edges=False,
-      gnn_center_mode="ema",
-      **kwargs,
   ):
-    super(GraphEncoder, self).__init__()
-    self.use_jk = use_jk
+    super().__init__()
     self.num_layers = num_layers
     self.hidden_dim = hidden_dim
     self.edge_prop_mode = str(edge_prop_mode).lower()
     if self.edge_prop_mode not in self.VALID_EDGE_MODES:
       raise ValueError(f"Unknown edge_prop_mode: {self.edge_prop_mode}")
 
-    self.use_edge_co_update = self.edge_prop_mode in (
-        "co_update",
-        "nb_co_update",
-    )
+    self.use_edge_co_update = self.edge_prop_mode in ("co_update", "nb_co_update")
     self.use_nb_relay = self.edge_prop_mode == "nb_co_update"
-
     self.gnn_dropout = float(gnn_dropout)
-    self.pooling_method = str(pooling_method).lower()
-    self.use_reconstruction_dist = use_reconstruction_dist
     self.use_global_dist = bool(use_global_dist)
     self.use_pairwise_gmn = bool(use_pairwise_gmn)
     self.pairwise_start_layer = int(pairwise_start_layer)
-    self.last_gnn_dist = None
-
-    print(
-        f"--> [GraphEncoder] edge_prop_mode={self.edge_prop_mode} | "
-        f"use_global_dist={self.use_global_dist} | "
-        f"use_pairwise_gmn={self.use_pairwise_gmn} (start={self.pairwise_start_layer})"
-    )
 
     self.app_feat_dim = int(app_feat_dim)
     self.app_mlp_dim = (
@@ -201,60 +179,43 @@ class GraphEncoder(nn.Module):
     self.app_graph_dropout = float(app_graph_dropout)
     self.use_app_node_input = bool(use_app_node_input) and self.app_feat_dim > 0
     self.use_app_edges = bool(use_app_edges) and self.app_feat_dim > 0
+    self.out_dim = hidden_dim * num_layers
 
-    self.out_dim = (hidden_dim * num_layers) if use_jk else hidden_dim
-    self.gnn_center_mode = str(gnn_center_mode).lower()
+    print(
+        f"--> [GraphEncoder] edge_prop_mode={self.edge_prop_mode} | "
+        f"use_global_dist={self.use_global_dist} | "
+        f"use_pairwise_gmn={self.use_pairwise_gmn} (start={self.pairwise_start_layer})"
+    )
 
-    # 1. Input Encoders (Node & Edge Projections)
-    if use_input_mlp:
-      self.node_encoder = nn.Sequential(
-          nn.Linear(node_feat_dim, hidden_dim),
-          nn.BatchNorm1d(hidden_dim),
-          nn.ReLU(),
-          nn.Linear(hidden_dim, hidden_dim),
-          nn.BatchNorm1d(hidden_dim),
-          nn.ReLU(),
-      )
-      self.edge_encoder = nn.Sequential(
-          nn.Linear(edge_feat_dim, hidden_dim),
-          nn.BatchNorm1d(hidden_dim),
-          nn.ReLU(),
-          nn.Linear(hidden_dim, hidden_dim),
-          nn.BatchNorm1d(hidden_dim),
-          nn.ReLU(),
-      )
-    else:
-      self.node_encoder = nn.Sequential(
-          nn.Linear(node_feat_dim, hidden_dim),
-          nn.BatchNorm1d(hidden_dim),
-          nn.ReLU(),
-      )
-      self.edge_encoder = nn.Sequential(
-          nn.Linear(edge_feat_dim, hidden_dim),
-          nn.BatchNorm1d(hidden_dim),
-          nn.ReLU(),
-      )
+    # 1. Input Encoders (Node & Edge 2-Layer MLPs)
+    self.node_encoder = nn.Sequential(
+        nn.Linear(node_feat_dim, hidden_dim),
+        nn.BatchNorm1d(hidden_dim),
+        nn.ReLU(),
+        nn.Linear(hidden_dim, hidden_dim),
+        nn.BatchNorm1d(hidden_dim),
+        nn.ReLU(),
+    )
+    self.edge_encoder = nn.Sequential(
+        nn.Linear(edge_feat_dim, hidden_dim),
+        nn.BatchNorm1d(hidden_dim),
+        nn.ReLU(),
+        nn.Linear(hidden_dim, hidden_dim),
+        nn.BatchNorm1d(hidden_dim),
+        nn.ReLU(),
+    )
 
     # 2. GINE Message Passing & Dynamic Edge Co-Update Layers
     self.layers = nn.ModuleList()
     self.norms = nn.ModuleList()
-
     for _ in range(num_layers):
       nn_mlp = nn.Sequential(
           nn.Linear(hidden_dim, hidden_dim),
           nn.ReLU(),
           nn.Linear(hidden_dim, hidden_dim),
       )
-      self.layers.append(
-          GINEConv(nn_mlp, edge_dim=hidden_dim, train_eps=train_eps)
-      )
-
-      if norm_type == "graph":
-        self.norms.append(GraphNorm(hidden_dim))
-      elif norm_type == "layer":
-        self.norms.append(nn.LayerNorm(hidden_dim))
-      elif norm_type == "batch":
-        self.norms.append(nn.BatchNorm1d(hidden_dim))
+      self.layers.append(GINEConv(nn_mlp, edge_dim=hidden_dim, train_eps=True))
+      self.norms.append(GraphNorm(hidden_dim))
 
     if self.use_edge_co_update:
       num_edge_layers = max(num_layers - 1, 1)
@@ -269,26 +230,9 @@ class GraphEncoder(nn.Module):
                 nn.Linear(hidden_dim, hidden_dim),
             )
         )
-        if norm_type == "graph":
-          self.edge_norms.append(GraphNorm(hidden_dim))
-        elif norm_type == "layer":
-          self.edge_norms.append(nn.LayerNorm(hidden_dim))
-        elif norm_type == "batch":
-          self.edge_norms.append(nn.BatchNorm1d(hidden_dim))
+        self.edge_norms.append(GraphNorm(hidden_dim))
 
-    # 3. Pooling / Readout Setup
-    if self.pooling_method == "global_attention":
-      gate_nn = nn.Sequential(
-          nn.Linear(self.out_dim, self.out_dim // 2),
-          nn.ReLU(),
-          nn.Linear(self.out_dim // 2, 1),
-      )
-      self.pool_op = GlobalAttention(gate_nn=gate_nn)
-
-    # 4. Zero-Parameter GNN Output Mean Centering
-    self.register_buffer("gnn_running_mean", torch.zeros(1, self.out_dim))
-    self.register_buffer("gnn_mean_init", torch.tensor(False))
-
+    # 3. Optional Per-Layer Pairwise GMN (kept for 351-class tieredImageNet)
     if self.use_pairwise_gmn:
       self.pair_match_mlps = nn.ModuleList(
           [
@@ -305,9 +249,8 @@ class GraphEncoder(nn.Module):
           [nn.Parameter(torch.zeros(1)) for _ in range(num_layers)]
       )
 
-    # 5. Visual Appearance Input Heads (All prefixed with `app_` for LR routing)
-    needs_app_stem = self.use_app_node_input or self.use_app_edges
-    if needs_app_stem:
+    # 4. Visual Appearance Input Heads (All prefixed with `app_` for LR routing)
+    if self.use_app_node_input or self.use_app_edges:
       self.app_input_mlp = nn.Sequential(
           nn.LayerNorm(self.app_feat_dim),
           nn.Linear(self.app_feat_dim, self.app_mlp_dim),
@@ -335,28 +278,11 @@ class GraphEncoder(nn.Module):
       )
       self.app_edge_alpha = nn.Parameter(torch.zeros(1, hidden_dim))
 
-  def _apply_pooling(self, x_final, batch):
-    if self.pooling_method == "global_attention":
-      return self.pool_op(x_final, batch)
-    return global_mean_pool(x_final, batch)
+  @staticmethod
+  def _center_gnn_nodes(h_nodes):
+    """Stateless, cross-domain-safe per-vector channel centering."""
+    return h_nodes - h_nodes.mean(dim=-1, keepdim=True)
 
-  def _center_gnn_nodes(self, h_nodes, batch):
-    if self.gnn_center_mode == "none" or h_nodes.numel() == 0:
-      return h_nodes
-    if self.gnn_center_mode == "per_vector":
-      return h_nodes - h_nodes.mean(dim=-1, keepdim=True)
-    # Default: "ema" (100% backward-compatible)
-    if self.training and batch is not None:
-      with torch.no_grad():
-        g_means = global_mean_pool(h_nodes.detach(), batch)
-        b_mean = g_means.mean(dim=0, keepdim=True)
-        if not bool(self.gnn_mean_init.item()):
-          self.gnn_running_mean.copy_(b_mean)
-          self.gnn_mean_init.fill_(True)
-        else:
-          self.gnn_running_mean.lerp_(b_mean, 0.05)
-    return h_nodes - self.gnn_running_mean
-  
   def _apply_pairwise_match(
       self, h1, h2, batch1, batch2, N_query, N_support, layer_idx
   ):
@@ -411,13 +337,8 @@ class GraphEncoder(nn.Module):
       edge_in = torch.cat([e, h_sum, h_diff], dim=-1)
 
     e_upd = self.edge_updaters[layer_idx](edge_in)
-    edge_norm = self.edge_norms[layer_idx]
-    if isinstance(edge_norm, GraphNorm):
-      edge_batch = batch[src] if batch is not None else None
-      e_upd = edge_norm(e_upd, edge_batch)
-    else:
-      e_upd = edge_norm(e_upd)
-    e_upd = F.relu(e_upd)
+    edge_batch = batch[src] if batch is not None else None
+    e_upd = F.relu(self.edge_norms[layer_idx](e_upd, edge_batch))
     if layer_idx < self.num_layers - 1 and self.gnn_dropout > 0.0:
       e_upd = F.dropout(e_upd, p=self.gnn_dropout, training=self.training)
     return e + e_upd
@@ -459,7 +380,6 @@ class GraphEncoder(nn.Module):
     )
 
     a = self._encode_appearance(data, batch=batch)
-
     x = self.node_encoder(x)
     edge_attr = self.edge_encoder(edge_attr)
 
@@ -477,30 +397,19 @@ class GraphEncoder(nn.Module):
     layer_outputs = []
     for i, layer in enumerate(self.layers):
       x_in = x
-      x = layer(x, edge_index, edge_attr=edge_attr)
-      x = (
-          self.norms[i](x, batch)
-          if isinstance(self.norms[i], GraphNorm)
-          else self.norms[i](x)
-      )
-      x = F.relu(x)
-
+      x = F.relu(self.norms[i](layer(x, edge_index, edge_attr=edge_attr), batch))
       if i < self.num_layers - 1 and self.gnn_dropout > 0.0:
         x = F.dropout(x, p=self.gnn_dropout, training=self.training)
-
       x = x + x_in
 
       if self.use_edge_co_update and i < self.num_layers - 1:
         edge_attr = self._update_edge_state(
             edge_attr, x, edge_index, batch, i, rev_idx=rev_idx, has_rev=has_rev
         )
+      layer_outputs.append(x)
 
-      if self.use_jk:
-        layer_outputs.append(x)
-
-    x_final = torch.cat(layer_outputs, dim=-1) if self.use_jk else x
-    x_final = self._center_gnn_nodes(x_final, batch)
-    pooled = self._apply_pooling(x_final, batch)
+    x_final = self._center_gnn_nodes(torch.cat(layer_outputs, dim=-1))
+    pooled = global_mean_pool(x_final, batch)
     if return_nodes:
       return pooled, x_final
     return pooled
@@ -521,14 +430,10 @@ class GraphEncoder(nn.Module):
     )
 
     N_query = (
-        g1.num_graphs
-        if hasattr(g1, "num_graphs")
-        else int(batch1.max().item() + 1)
+        g1.num_graphs if hasattr(g1, "num_graphs") else int(batch1.max().item() + 1)
     )
     N_support = (
-        g2.num_graphs
-        if hasattr(g2, "num_graphs")
-        else int(batch2.max().item() + 1)
+        g2.num_graphs if hasattr(g2, "num_graphs") else int(batch2.max().item() + 1)
     )
 
     h1 = self.node_encoder(x1)
@@ -559,10 +464,9 @@ class GraphEncoder(nn.Module):
         else (None, None)
     )
 
-    layer_outputs1 = []
-    layer_outputs2 = []
-
+    layer_outputs1, layer_outputs2 = [], []
     paired_active = False
+
     for i, layer in enumerate(self.layers):
       if (
           self.use_pairwise_gmn
@@ -579,25 +483,9 @@ class GraphEncoder(nn.Module):
         layer_outputs2 = [t.repeat(N_query, 1) for t in layer_outputs2]
         paired_active = True
 
-      h1_in = h1
-      h2_in = h2
-
-      h1 = layer(h1, edge_index1, edge_attr=e1)
-      h2 = layer(h2, edge_index2, edge_attr=e2)
-
-      h1 = (
-          self.norms[i](h1, batch1)
-          if isinstance(self.norms[i], GraphNorm)
-          else self.norms[i](h1)
-      )
-      h2 = (
-          self.norms[i](h2, batch2)
-          if isinstance(self.norms[i], GraphNorm)
-          else self.norms[i](h2)
-      )
-
-      h1 = F.relu(h1)
-      h2 = F.relu(h2)
+      h1_in, h2_in = h1, h2
+      h1 = F.relu(self.norms[i](layer(h1, edge_index1, edge_attr=e1), batch1))
+      h2 = F.relu(self.norms[i](layer(h2, edge_index2, edge_attr=e2), batch2))
       if i < self.num_layers - 1 and self.gnn_dropout > 0.0:
         h1 = F.dropout(h1, p=self.gnn_dropout, training=self.training)
         h2 = F.dropout(h2, p=self.gnn_dropout, training=self.training)
@@ -617,33 +505,20 @@ class GraphEncoder(nn.Module):
             e2, h2, edge_index2, batch2, i, rev_idx=rev_idx2, has_rev=has_rev2
         )
 
-      if self.use_jk:
-        layer_outputs1.append(h1)
-        layer_outputs2.append(h2)
+      layer_outputs1.append(h1)
+      layer_outputs2.append(h2)
 
-    h1_final = torch.cat(layer_outputs1, dim=-1) if self.use_jk else h1
-    h2_final = torch.cat(layer_outputs2, dim=-1) if self.use_jk else h2
+    h1_final = self._center_gnn_nodes(torch.cat(layer_outputs1, dim=-1))
+    h2_final = self._center_gnn_nodes(torch.cat(layer_outputs2, dim=-1))
 
-    h1_final = self._center_gnn_nodes(h1_final, batch1)
-    h2_final = self._center_gnn_nodes(h2_final, batch2)
-
-    self.last_gnn_dist = None
-    if self.use_reconstruction_dist:
-      dist = compute_cross_transformer_reconstruction_distance(
-          h1_final=h1_final,
-          h2_final=h2_final,
-          batch1=batch1,
-          batch2=batch2,
-          N_query=N_query,
-          N_support=N_support,
-          use_global_dist=self.use_global_dist,
-          paired=paired_active,
-      )
-      return dist, None, None
-    else:
-      pooled1 = self._apply_pooling(h1_final, batch1)
-      pooled2 = self._apply_pooling(h2_final, batch2)
-      z1_norm = F.normalize(pooled1, p=2, dim=-1)
-      z2_norm = F.normalize(pooled2, p=2, dim=-1)
-      dist = torch.cdist(z1_norm, z2_norm, p=2) ** 2
-      return dist, z1_norm, z2_norm
+    dist = compute_cross_transformer_reconstruction_distance(
+        h1_final=h1_final,
+        h2_final=h2_final,
+        batch1=batch1,
+        batch2=batch2,
+        N_query=N_query,
+        N_support=N_support,
+        use_global_dist=self.use_global_dist,
+        paired=paired_active,
+    )
+    return dist, None, None

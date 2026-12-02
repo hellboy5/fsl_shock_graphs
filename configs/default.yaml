@@ -14,85 +14,66 @@ task:
   n_way: 5
   n_shot: 1
   n_query: 15
-  train_n_way: null             # Optional higher-way training (e.g. 6, 7, 10); null = n_way
+  train_n_way: null             # Optional higher-way training (e.g. 9); null = n_way
   train_n_query: null           # Optional train queries/class; null = n_query
   train_episodes: 500
   val_episodes: 600
   test_episodes: 10000
 
-# Model Architecture Configuration (Champion: 4L Coarse GINE h128 + Set Recon)
+# Model Architecture (4L Coarse GINE h128 + nb_co_update + per_vector Centering)
 model:
   modality: "multimodal"        # Options: 'graph', 'vision', 'multimodal'
-  fsl_method: "gmn"             # Options: 'protonet' (Stage 1), 'gmn' (Stage 2)
+  fsl_method: "gmn"             # Options: 'protonet' (Global 1-NN), 'gmn' (Unpooled Set Recon)
   vision_checkpoint: "checkpoints/pretrained_resnet12/resnet12_deepemd_pretrain.pth"
+
   num_layers: 4
   graph_hidden_dim: 128
-  edge_prop_mode: "nb_co_update" # Temp sweep: 'none' | 'co_update' | 'nb_co_update'
+  edge_prop_mode: "nb_co_update" # Options: 'none' | 'co_update' | 'nb_co_update'
   node_feat_dim: 11
   edge_feat_dim: 14
-  gnn_dropout: 0.1              # Feature dropout inside intermediate GINE layers & app_input_mlp
-  norm_type: "graph"            # Options: 'graph', 'layer', 'batch'
-  pooling_method: "mean"        # Options: 'mean', 'global_attention'
-  train_eps: true
-  use_input_mlp: true
-  use_jk: true
-  use_reconstruction_dist: true # true = Unpooled Set Reconstruction, false = Global Pooled cdist
-  distance_metric: "cosine"     # Used when fsl_method == 'protonet'
-  pretrain_cosine_scale: 10.0   # Stage 1 64-class cosine logit multiplier (scale * cos)
-  gmn_dist_scale: 5.0           # Stage 2 GMN distance logit multiplier (-scale * dist)
-  cnn_dist_scale: 5.0           # Stage 3B CNN-C cosine distance scale
-  chamfer_dist_scale: 6.5       # Stage 3B ShockVis ChamferMax scale (eval_mm_v2 tau=6.55)
+  gnn_dropout: 0.1              # Feature dropout inside GINE layers & app_input_mlp
+
+  use_global_dist: true         # true = 0.85*local + 0.15*global | false = 1.00*local_recon_dist
+  use_pairwise_gmn: false       # Strictly-inductive per-layer pairwise GMN (kept for tieredImageNet)
+  pairwise_start_layer: 1       # First GINE layer (0-indexed) to expand pairs & cross-attend
+
+  # --- Distance Scales & Multimodal Fusion Weights ---
+  gmn_dist_scale: 5.0           # GMN distance logit multiplier (-scale * dist)
+  cnn_dist_scale: 5.0           # Decoupled CNN-C cosine distance scale
+  chamfer_dist_scale: 6.5       # Decoupled ShockVis ChamferMax scale
   mm_cnn_weight: 0.43           # 3-way log-pool weight on CNN-C
   mm_chamfer_weight: 0.25       # 3-way log-pool weight on ShockVis ChamferMax (0.0 = 2-way)
-  use_global_dist: true         # True: 0.85*local + 0.15*global | False: 1.00*local_recon_dist
-  use_pairwise_gmn: false       # Strictly-inductive per-layer pairwise GMN cross-attention
-  pairwise_start_layer: 1       # First GINE layer (0-indexed) to expand pairs & cross-attend
-  gnn_center_mode: "ema"        # Options: 'ema' | 'per_vector' (Cross-Domain safe) | 'none'
 
-  # --- Visual Hypercolumn Extraction Settings ---
+  # --- Visual Hypercolumn Extraction ---
   hc_layers: [2, 3, 4]          # ResNet stages to concat (1,120-D)
-  hc_unfreeze_layers: [4]       # ResNet stages to fine-tune in Stage 2: [] (frozen), [4], [3, 4]
+  hc_unfreeze_layers: []        # ResNet stages to fine-tune: [] (frozen), [4], [3, 4]
   hc_radius_mode: "disk_5pt"    # "none" | "concat_r" | "disk_5pt" | "disk_9pt" | "center_ring_concat"
 
-  # --- Multimodal Appearance Fusion Toggles ---
-  app_mlp_dim: 256              # Intermediate hidden dim of app_input_mlp (128, 256, 384)
+  # --- Multimodal Appearance Fusion ---
+  app_mlp_dim: 256              # Hidden dim of app_input_mlp
   app_graph_dropout: 0.35       # Whole-graph modality dropout on x_app during training
-  use_app_node_input: true      # Option 1: Gated appearance residual on initial node features
-  use_app_edges: true           # Option 2: Gated edge appearance contrast |a_u - a_v| on edges
+  use_app_node_input: true      # Gated appearance residual on initial node features
+  use_app_edges: true           # Gated edge appearance contrast |a_u - a_v| on edges
 
-# Pretrain Hyperparameters:
+# Stage-1 Pretrain Hyperparameters
 pretrain:
-  use_base_image_sampler: true  # 1 random aug per unique base image per epoch
   val_every: 10
-  label_smoothing: 0.0          # e.g. 0.1
-  use_ema: false                # Weight EMA (ModelEMA)
-  ema_decay: 0.995
-  use_supcon: false             # Supervised Contrastive loss with throwaway 2-layer MLP
-  supcon_weight: 0.5
-  supcon_temp: 0.1
-  supcon_k: 4                   # K unique images per class in each P x K batch
-  use_bdc: false                # Parameter-free 2nd-order BDC pooling (Stage 1 head only)
-  bdc_dim: 64                   # Projection dim before BDC (out = bdc_dim*(bdc_dim+1)//2)
-  distill_teacher_path: null    # Path to Gen-1 best_model.pth for Born-Again Self-Distillation
-  distill_mode: "kl"            # Options: 'kl' | 'dkd' | 'kl_feat'
-  distill_alpha: 0.5            # Weight on distillation term: (1-alpha)*CE + alpha*Distill
-  distill_temp: 2.0             # Softmax temperature for distillation
+  cosine_scale: 10.0            # Stage-1 cosine classifier multiplier (scale * cos)
+  warm_start_path: null         # Optional Stage-1 pure-shape checkpoint (e.g., G1 -> G3)
+  distill_teacher_path: null    # Optional Gen-1 checkpoint for DKD self-distillation
+  distill_alpha: 0.3            # Weight on DKD term: (1-alpha)*CE + alpha*DKD
+  distill_temp: 4.0             # Softmax temperature for DKD
   distill_dkd_beta: 8.0         # Non-target-class weight (beta) for DKD
-  distill_feat_weight: 0.5      # Weight on cosine feature loss for 'kl_feat'
-  use_mae: false                # GraphMAE masked node reconstruction (0 test-time params)
-  mae_mask_ratio: 0.20          # Fraction of shock nodes masked per batch
-  mae_weight: 0.25              # Weight on scaled cosine reconstruction loss
-  mae_gamma: 2.0                # Focal exponent gamma in (1 - cos)^gamma
 
 # Training Hyperparameters
 training:
-  epochs: 10                    # Stage 2 default (pass training.epochs=60 for Stage 1 'pretrain')
-  batch_size: 128               # Used in Stage 1 'pretrain'
-  lr: 0.001                     # Stage 1 pre-training learning rate
-  backbone_lr: 0.00002          # Stage 2 GMN GINE backbone learning rate (2e-5)
-  matching_lr: 0.0005           # Stage 2 GMN matching head learning rate (5e-4)
-  vision_lr: 0.00001            # Stage 2 unfrozen ResNet-12 stages learning rate (1e-5)
-  co_train_alpha: 0.5           # Weight for auxiliary GNN-branch co-training loss
+  epochs: 10                    # Stage 2 default (pass training.epochs=400 for Stage 1 'pretrain')
+  batch_size: 128               # Stage 1 pretrain batch size
+  lr: 0.001                     # Stage 1 pretrain LR
+  backbone_lr: 0.00002          # Stage 2 GMN GINE backbone LR (2e-5)
+  matching_lr: 0.0005           # Stage 2 GMN matching head LR (5e-4)
+  vision_lr: 0.00001            # Stage 2 unfrozen ResNet-12 LR (1e-5)
+  co_train_alpha: 0.5           # Auxiliary GNN-branch co-training loss weight
   weight_decay: 0.001           # AdamW weight decay
   save_dir: "experiments"
   num_workers: 4
