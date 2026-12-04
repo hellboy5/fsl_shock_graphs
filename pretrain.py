@@ -68,6 +68,12 @@ class GraphClassificationModel(nn.Module):
 
   def __init__(self, cfg, app_feat_dim=0):
     super().__init__()
+    _stage_ch = {1: 64, 2: 160, 3: 320, 4: 640}
+    app_stage_dims = (
+        tuple(_stage_ch[int(s)] for s in cfg.model.hc_layers)
+        if app_feat_dim > 0
+        else None
+    )
     self.encoder = GraphEncoder(
         node_feat_dim=cfg.model.node_feat_dim,
         edge_feat_dim=cfg.model.edge_feat_dim,
@@ -78,6 +84,8 @@ class GraphClassificationModel(nn.Module):
         use_global_dist=cfg.model.use_global_dist,
         app_feat_dim=app_feat_dim,
         app_mlp_dim=cfg.model.app_mlp_dim,
+        app_proj_mode=getattr(cfg.model, "app_proj_mode", "flat"),
+        app_stage_dims=app_stage_dims,
         app_graph_dropout=cfg.model.app_graph_dropout,
         use_app_node_input=cfg.model.use_app_node_input,
         use_app_edges=cfg.model.use_app_edges,
@@ -285,11 +293,35 @@ def run_pretraining(cfg, device):
         f"(alpha={distill_alpha}, T={distill_temp}, beta={distill_dkd_beta})"
     )
 
-  optimizer = optim.AdamW(
-      model.parameters(),
-      lr=float(cfg.training.lr),
-      weight_decay=float(cfg.training.weight_decay),
-  )
+  base_lr = float(cfg.training.lr)
+  ws_backbone_lr = getattr(cfg.pretrain, "warm_start_backbone_lr", None)
+  if ws_backbone_lr is not None:
+    backbone_params, fresh_params = [], []
+    for name, p in model.named_parameters():
+      if not p.requires_grad:
+        continue
+      if name.startswith("encoder.") and not name.startswith("encoder.app_"):
+        backbone_params.append(p)
+      else:
+        fresh_params.append(p)
+    optimizer = optim.AdamW(
+        [
+            {"params": backbone_params, "lr": float(ws_backbone_lr)},
+            {"params": fresh_params, "lr": base_lr},
+        ],
+        weight_decay=float(cfg.training.weight_decay),
+    )
+    print(
+        f"--> [Optimizer] Differential LR: backbone={float(ws_backbone_lr):.1e} "
+        f"({len(backbone_params)} tensors) | app+cls={base_lr:.1e} ({len(fresh_params)} tensors)"
+    )
+  else:
+    optimizer = optim.AdamW(
+        model.parameters(),
+        lr=base_lr,
+        weight_decay=float(cfg.training.weight_decay),
+    )
+
   scheduler = optim.lr_scheduler.CosineAnnealingLR(
       optimizer, T_max=epochs, eta_min=1e-6
   )

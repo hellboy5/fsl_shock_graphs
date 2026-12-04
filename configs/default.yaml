@@ -25,14 +25,12 @@ model:
   modality: "multimodal"        # Options: 'graph', 'vision', 'multimodal'
   fsl_method: "gmn"             # Options: 'protonet' (Global 1-NN), 'gmn' (Unpooled Set Recon)
   vision_checkpoint: "checkpoints/pretrained_resnet12/resnet12_deepemd_pretrain.pth"
-
   num_layers: 4
   graph_hidden_dim: 128
   edge_prop_mode: "nb_co_update" # Options: 'none' | 'co_update' | 'nb_co_update'
   node_feat_dim: 11
   edge_feat_dim: 14
   gnn_dropout: 0.1              # Feature dropout inside GINE layers & app_input_mlp
-
   use_global_dist: true         # true = 0.85*local + 0.15*global | false = 1.00*local_recon_dist
   use_pairwise_gmn: false       # Strictly-inductive per-layer pairwise GMN (kept for tieredImageNet)
   pairwise_start_layer: 1       # First GINE layer (0-indexed) to expand pairs & cross-attend
@@ -51,6 +49,7 @@ model:
 
   # --- Multimodal Appearance Fusion ---
   app_mlp_dim: 256              # Hidden dim of app_input_mlp
+  app_proj_mode: "flat"         # "flat" (320k MLP) | "per_stage" (96k grouped S2/S3/S4 adapter)
   app_graph_dropout: 0.35       # Whole-graph modality dropout on x_app during training
   use_app_node_input: true      # Gated appearance residual on initial node features
   use_app_edges: true           # Gated edge appearance contrast |a_u - a_v| on edges
@@ -60,6 +59,7 @@ pretrain:
   val_every: 10
   cosine_scale: 10.0            # Stage-1 cosine classifier multiplier (scale * cos)
   warm_start_path: null         # Optional Stage-1 pure-shape checkpoint (e.g., G1 -> G3)
+  warm_start_backbone_lr: null  # Optional differential LR for pretrained GINE backbone (null = training.lr)
   distill_teacher_path: null    # Optional Gen-1 checkpoint for DKD self-distillation
   distill_alpha: 0.3            # Weight on DKD term: (1-alpha)*CE + alpha*DKD
   distill_temp: 4.0             # Softmax temperature for DKD
@@ -67,7 +67,7 @@ pretrain:
 
 # Training Hyperparameters
 training:
-  epochs: 10                    # Stage 2 default (pass training.epochs=400 for Stage 1 'pretrain')
+  epochs: 10                    # Stage 2 default (pass training.epochs=600 for Stage 1 'pretrain')
   batch_size: 128               # Stage 1 pretrain batch size
   lr: 0.001                     # Stage 1 pretrain LR
   backbone_lr: 0.00002          # Stage 2 GMN GINE backbone LR (2e-5)

@@ -62,6 +62,12 @@ class MultimodalFewShotNetwork(nn.Module):
       app_feat_dim = (
           self.vision_encoder.hc_out_dim if self.modality == 'multimodal' else 0
       )
+      _stage_ch = {1: 64, 2: 160, 3: 320, 4: 640}
+      app_stage_dims = (
+          tuple(_stage_ch[int(s)] for s in cfg.model.hc_layers)
+          if self.modality == 'multimodal'
+          else None
+      )
       self.graph_encoder = GraphEncoder(
           node_feat_dim=cfg.model.node_feat_dim,
           edge_feat_dim=cfg.model.edge_feat_dim,
@@ -74,6 +80,8 @@ class MultimodalFewShotNetwork(nn.Module):
           pairwise_start_layer=cfg.model.pairwise_start_layer,
           app_feat_dim=app_feat_dim,
           app_mlp_dim=cfg.model.app_mlp_dim,
+          app_proj_mode=getattr(cfg.model, 'app_proj_mode', 'flat'),
+          app_stage_dims=app_stage_dims,
           app_graph_dropout=cfg.model.app_graph_dropout,
           use_app_node_input=cfg.model.use_app_node_input,
           use_app_edges=cfg.model.use_app_edges,

@@ -136,6 +136,34 @@ def compute_cross_transformer_reconstruction_distance(
   return local_dist
 
 
+class PerStageAppProjector(nn.Module):
+  """Grouped per-stage hypercolumn adapter (S2/S3/S4 -> 64-D each -> 128-D)."""
+
+  def __init__(self, stage_dims, hidden_dim, per_stage_dim=64, dropout=0.1):
+    super().__init__()
+    self.stage_dims = tuple(int(d) for d in stage_dims)
+    self.stage_projs = nn.ModuleList([
+        nn.Sequential(
+            nn.LayerNorm(d),
+            nn.Linear(d, per_stage_dim),
+            nn.GELU(),
+            nn.LayerNorm(per_stage_dim),
+        )
+        for d in self.stage_dims
+    ])
+    self.fuse = nn.Sequential(
+        nn.Dropout(dropout),
+        nn.Linear(per_stage_dim * len(self.stage_dims), hidden_dim),
+        nn.LayerNorm(hidden_dim),
+        nn.GELU(),
+    )
+
+  def forward(self, x_app):
+    chunks = torch.split(x_app, self.stage_dims, dim=-1)
+    projected = [proj(c) for proj, c in zip(self.stage_projs, chunks)]
+    return self.fuse(torch.cat(projected, dim=-1))
+
+
 class GraphEncoder(nn.Module):
   """4L GINE Backbone with Non-Backtracking Edge Propagation, per_vector Centering & Set Matching."""
 
@@ -154,6 +182,8 @@ class GraphEncoder(nn.Module):
       pairwise_start_layer=1,
       app_feat_dim=0,
       app_mlp_dim=None,
+      app_proj_mode="flat",
+      app_stage_dims=None,
       app_graph_dropout=0.35,
       use_app_node_input=True,
       use_app_edges=False,
@@ -176,6 +206,12 @@ class GraphEncoder(nn.Module):
     self.app_mlp_dim = (
         int(app_mlp_dim) if app_mlp_dim is not None else int(hidden_dim)
     )
+    self.app_proj_mode = str(app_proj_mode).lower()
+    self.app_stage_dims = (
+        tuple(int(d) for d in app_stage_dims)
+        if app_stage_dims is not None
+        else None
+    )
     self.app_graph_dropout = float(app_graph_dropout)
     self.use_app_node_input = bool(use_app_node_input) and self.app_feat_dim > 0
     self.use_app_edges = bool(use_app_edges) and self.app_feat_dim > 0
@@ -184,7 +220,8 @@ class GraphEncoder(nn.Module):
     print(
         f"--> [GraphEncoder] edge_prop_mode={self.edge_prop_mode} | "
         f"use_global_dist={self.use_global_dist} | "
-        f"use_pairwise_gmn={self.use_pairwise_gmn} (start={self.pairwise_start_layer})"
+        f"use_pairwise_gmn={self.use_pairwise_gmn} (start={self.pairwise_start_layer}) | "
+        f"app_proj={self.app_proj_mode}"
     )
 
     # 1. Input Encoders (Node & Edge 2-Layer MLPs)
@@ -251,15 +288,33 @@ class GraphEncoder(nn.Module):
 
     # 4. Visual Appearance Input Heads (All prefixed with `app_` for LR routing)
     if self.use_app_node_input or self.use_app_edges:
-      self.app_input_mlp = nn.Sequential(
-          nn.LayerNorm(self.app_feat_dim),
-          nn.Linear(self.app_feat_dim, self.app_mlp_dim),
-          nn.GELU(),
-          nn.Dropout(self.gnn_dropout),
-          nn.Linear(self.app_mlp_dim, hidden_dim),
-          nn.LayerNorm(hidden_dim),
-          nn.GELU(),
-      )
+      if self.app_proj_mode == "per_stage":
+        stage_dims = self.app_stage_dims or (
+            (160, 320, 640) if self.app_feat_dim == 1120 else None
+        )
+        if stage_dims is None or sum(stage_dims) != self.app_feat_dim:
+          raise ValueError(
+              f"per_stage requires sum(app_stage_dims) == app_feat_dim "
+              f"(got {stage_dims} vs {self.app_feat_dim})."
+          )
+        self.app_input_mlp = PerStageAppProjector(
+            stage_dims=stage_dims,
+            hidden_dim=hidden_dim,
+            per_stage_dim=64,
+            dropout=self.gnn_dropout,
+        )
+      elif self.app_proj_mode == "flat":
+        self.app_input_mlp = nn.Sequential(
+            nn.LayerNorm(self.app_feat_dim),
+            nn.Linear(self.app_feat_dim, self.app_mlp_dim),
+            nn.GELU(),
+            nn.Dropout(self.gnn_dropout),
+            nn.Linear(self.app_mlp_dim, hidden_dim),
+            nn.LayerNorm(hidden_dim),
+            nn.GELU(),
+        )
+      else:
+        raise ValueError(f"Unknown app_proj_mode: {self.app_proj_mode}")
 
     if self.use_app_node_input:
       self.app_node_gate = nn.Sequential(
