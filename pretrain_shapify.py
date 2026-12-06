@@ -1,0 +1,252 @@
+# pretrain_shapify.py
+import math
+import os
+import random
+import hydra
+import numpy as np
+import torch
+import torch.nn as nn
+import torch.nn.functional as F
+import torch.optim as optim
+from omegaconf import DictConfig, OmegaConf
+from torch.utils.data import DataLoader
+from torch_geometric.data import Batch
+from tqdm import tqdm
+
+from data.dataset import MultimodalFSLDataset
+from data.samplers import BaseImageRandomAugSampler, EpisodicBatchSampler
+from data.transforms import get_graph_transform, get_vision_transform
+from models.shapify import ShapifyVisionModel
+
+
+def set_seed(seed):
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
+    torch.cuda.manual_seed_all(seed)
+
+
+def seed_worker(worker_id):
+    worker_seed = torch.initial_seed() % (2**32)
+    np.random.seed(worker_seed)
+    random.seed(worker_seed)
+
+
+def collate_pretrain(data_list):
+    targets = torch.tensor([d.y.item() for d in data_list], dtype=torch.long)
+    imgs = torch.stack([d.x_img for d in data_list], dim=0)
+    for d in data_list:
+        del d.x_img
+    graphs = Batch.from_data_list(data_list) if hasattr(data_list[0], "edge_index") else None
+    return imgs, graphs, targets
+
+
+def collate_episodic(data_list):
+    imgs = torch.stack([d.x_img for d in data_list], dim=0)
+    for d in data_list:
+        del d.x_img
+    graphs = Batch.from_data_list(data_list) if hasattr(data_list[0], "edge_index") else None
+    return imgs, graphs
+
+
+class NormalizedLinear(nn.Module):
+    def __init__(self, in_features, out_features, scale=16.0):
+        super().__init__()
+        self.scale = float(scale)
+        self.weight = nn.Parameter(torch.Tensor(out_features, in_features))
+        nn.init.kaiming_uniform_(self.weight, a=math.sqrt(5))
+
+    def forward(self, x):
+        return self.scale * F.linear(F.normalize(x, p=2, dim=-1), F.normalize(self.weight, p=2, dim=-1))
+
+
+@torch.no_grad()
+def init_classifier_from_v1_means(model, classifier, train_loader, num_classes, device):
+    """Initializes 64-way cosine classifier weights with V1's exact base-class centroids."""
+    model.eval()
+    sums = torch.zeros(num_classes, model.out_dim, device=device)
+    counts = torch.zeros(num_classes, 1, device=device)
+    for imgs, graphs, targets in tqdm(train_loader, desc="Init V1 Class Means", leave=False):
+        imgs = imgs.to(device, non_blocking=True)
+        targets = targets.to(device, non_blocking=True)
+        if graphs is not None:
+            graphs = graphs.to(device, non_blocking=True)
+        feats = F.normalize(model.forward_features(imgs, graphs), p=2, dim=-1)
+        sums.index_add_(0, targets, feats)
+        counts.index_add_(0, targets, torch.ones(targets.size(0), 1, device=device))
+    means = F.normalize(sums / counts.clamp(min=1.0), p=2, dim=-1)
+    classifier.weight.data.copy_(means)
+    print("--> [Init] Initialized 64-way cosine classifier from V1 base-class centroids.")
+
+
+@torch.no_grad()
+def evaluate_1nn(model, loader, n_way, n_shot, n_query, device, shuffle_graphs=False):
+    model.eval()
+    targets = torch.arange(n_way).repeat_interleave(n_query).long().to(device)
+    n_support = n_way * n_shot
+    accs = []
+    for imgs, graphs in loader:
+        imgs = imgs.to(device, non_blocking=True)
+        if graphs is not None:
+            if shuffle_graphs:
+                g_list = graphs.to_data_list()
+                perm = torch.randperm(len(g_list)).tolist()
+                graphs = Batch.from_data_list([g_list[i] for i in perm])
+            graphs = graphs.to(device, non_blocking=True)
+        emb = F.normalize(model.forward_features(imgs, graphs), p=2, dim=-1)
+        proto = F.normalize(emb[:n_support].view(n_way, n_shot, -1).mean(dim=1), p=2, dim=-1)
+        preds = torch.mm(emb[n_support:], proto.t()).argmax(dim=-1)
+        accs.append((preds == targets).float().mean().item() * 100.0)
+    mean_acc = float(np.mean(accs))
+    ci = float(1.96 * np.std(accs) / np.sqrt(len(accs)))
+    return mean_acc, ci
+
+
+@hydra.main(version_base=None, config_path="configs", config_name="default")
+def main(cfg: DictConfig):
+    set_seed(int(cfg.seed))
+    device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
+
+    # Read Shapify CLI overrides (+shapify.*)
+    sh_mode = str(OmegaConf.select(cfg, "shapify.mode", default="pre_s4_splat")).lower()
+    unfreeze = OmegaConf.select(cfg, "shapify.unfreeze_stages", default=[4])
+    g1_ckpt = OmegaConf.select(
+        cfg,
+        "shapify.g1_ckpt",
+        default="experiments/ps_repro_clean_600ep/stage1_gen2_dkd/checkpoints/best_model.pth",
+    )
+    cnn_lr = float(OmegaConf.select(cfg, "shapify.cnn_lr", default=1e-4))
+    adapter_lr = float(OmegaConf.select(cfg, "shapify.adapter_lr", default=1e-3))
+    l2_sp_lambda = float(OmegaConf.select(cfg, "shapify.l2_sp", default=1e-2))
+    cosine_scale = float(OmegaConf.select(cfg, "shapify.cosine_scale", default=16.0))
+    use_jitter = bool(OmegaConf.select(cfg, "shapify.train_jitter", default=True))
+
+    epochs = int(cfg.training.epochs)
+    batch_size = int(cfg.training.batch_size)
+    num_workers = int(cfg.training.num_workers)
+    save_dir = cfg.training.save_dir
+    os.makedirs(os.path.join(save_dir, "checkpoints"), exist_ok=True)
+    ckpt_path = os.path.join(save_dir, "checkpoints", "best_model.pth")
+
+    ds_modality = "vision" if sh_mode == "ctrl" else "multimodal"
+    g_tf = get_graph_transform(cfg) if ds_modality == "multimodal" else None
+    v_tf_train = get_vision_transform(cfg, train_jitter=use_jitter)
+    v_tf_eval = get_vision_transform(cfg, train_jitter=False)
+
+    train_set = MultimodalFSLDataset(cfg.dataset, modality=ds_modality, split="train", vision_transform=v_tf_train, graph_transform=g_tf)
+    train_set_clean = MultimodalFSLDataset(cfg.dataset, modality=ds_modality, split="train", vision_transform=v_tf_eval, graph_transform=g_tf)
+    val_set = MultimodalFSLDataset(cfg.dataset, modality=ds_modality, split="val", vision_transform=v_tf_eval, graph_transform=g_tf)
+    test_set = MultimodalFSLDataset(cfg.dataset, modality=ds_modality, split="test", vision_transform=v_tf_eval, graph_transform=g_tf)
+
+    train_sampler = BaseImageRandomAugSampler(train_set.labels, train_set.base_names, shuffle=True)
+    train_loader = DataLoader(
+        train_set, batch_size=batch_size, sampler=train_sampler, drop_last=True,
+        num_workers=num_workers, collate_fn=collate_pretrain, pin_memory=True,
+        persistent_workers=(num_workers > 0), worker_init_fn=seed_worker,
+    )
+    init_loader = DataLoader(
+        train_set_clean, batch_size=batch_size,
+        sampler=BaseImageRandomAugSampler(train_set_clean.labels, train_set_clean.base_names, shuffle=False),
+        num_workers=num_workers, collate_fn=collate_pretrain, pin_memory=True,
+    )
+
+    n_way, n_shot, n_query = int(cfg.task.n_way), int(cfg.task.n_shot), int(cfg.task.n_query)
+
+    # Locked 600 validation episodes
+    val_sampler = EpisodicBatchSampler(val_set.labels, val_set.base_names, n_way, n_shot, n_query, int(cfg.task.val_episodes))
+    rng_np, rng_py = np.random.get_state(), random.getstate()
+    np.random.seed(int(cfg.seed) + 10000)
+    random.seed(int(cfg.seed) + 10000)
+    fixed_val_eps = list(val_sampler)
+    np.random.set_state(rng_np)
+    random.setstate(rng_py)
+    val_loader = DataLoader(val_set, batch_sampler=fixed_val_eps, collate_fn=collate_episodic, num_workers=num_workers, pin_memory=True)
+
+    model = ShapifyVisionModel(cfg, mode=sh_mode, unfreeze_stages=unfreeze, g1_ckpt_path=g1_ckpt).to(device)
+    classifier = NormalizedLinear(model.out_dim, int(cfg.dataset.num_classes), scale=cosine_scale).to(device)
+    init_classifier_from_v1_means(model, classifier, init_loader, int(cfg.dataset.num_classes), device)
+
+    # Parameter groups: SGD with L2-SP (wd=0) on CNN, standard wd=5e-4 on Adapter + Classifier
+    cnn_params = [p for p in model.cnn.parameters() if p.requires_grad]
+    fresh_params = list(classifier.parameters())
+    if model.adapter is not None:
+        fresh_params += [p for p in model.adapter.parameters() if p.requires_grad]
+
+    optimizer = optim.SGD(
+        [
+            {"params": cnn_params, "lr": cnn_lr, "weight_decay": 0.0},
+            {"params": fresh_params, "lr": adapter_lr, "weight_decay": 5e-4},
+        ],
+        momentum=0.9,
+        nesterov=True,
+    )
+    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
+    criterion = nn.CrossEntropyLoss()
+
+    # Epoch-0 sanity check (must match V1 bit-for-bit)
+    ep0_val, ep0_ci = evaluate_1nn(model, val_loader, n_way, n_shot, n_query, device)
+    best_val_acc = ep0_val
+    torch.save({"epoch": 0, "model_state_dict": model.state_dict(), "best_val_acc": best_val_acc}, ckpt_path)
+    print("=" * 80)
+    print(f"  SHAPIFY PRETRAIN | mode={sh_mode} | unfreeze={list(unfreeze)} | jitter={use_jitter} | L2-SP={l2_sp_lambda}")
+    print(f"  Epoch 000/{epochs:03d} | Locked Val Global 1-NN: {ep0_val:.2f}% ± {ep0_ci:.2f}% (V1 Baseline)")
+    print("=" * 80)
+
+    for epoch in range(1, epochs + 1):
+        model.train()
+        classifier.train()
+        losses, accs = [], []
+
+        for imgs, graphs, targets in tqdm(train_loader, desc=f"Ep {epoch:02d}/{epochs:02d}", leave=False):
+            imgs = imgs.to(device, non_blocking=True)
+            targets = targets.to(device, non_blocking=True)
+            if graphs is not None:
+                graphs = graphs.to(device, non_blocking=True)
+
+            optimizer.zero_grad(set_to_none=True)
+            feats = model.forward_features(imgs, graphs)
+            logits = classifier(feats)
+            ce_loss = criterion(logits, targets)
+            loss = ce_loss + l2_sp_lambda * model.l2_sp_loss()
+            loss.backward()
+            torch.nn.utils.clip_grad_norm_(cnn_params + fresh_params, max_norm=2.0)
+            optimizer.step()
+
+            losses.append(ce_loss.item())
+            accs.append((logits.argmax(dim=-1) == targets).float().mean().item() * 100.0)
+
+        scheduler.step()
+        val_acc, val_ci = evaluate_1nn(model, val_loader, n_way, n_shot, n_query, device)
+        alpha_str = ""
+        if model.adapter is not None and hasattr(model.adapter, "alpha"):
+            alpha_str = f" | tanh(a)={torch.tanh(model.adapter.alpha).item():.4f}"
+        print(
+            f"Epoch {epoch:03d}/{epochs:03d} | CE: {np.mean(losses):.4f} | "
+            f"Train: {np.mean(accs):.2f}% | Locked Val: {val_acc:.2f}% ± {val_ci:.2f}% | "
+            f"LR: {optimizer.param_groups[0]['lr']:.6f}{alpha_str}"
+        )
+        if val_acc > best_val_acc:
+            best_val_acc = val_acc
+            torch.save(
+                {"epoch": epoch, "model_state_dict": model.state_dict(), "best_val_acc": best_val_acc},
+                ckpt_path,
+            )
+            print(f"  -> [SAVED NEW BEST] Locked Val: {best_val_acc:.2f}%")
+
+    # --- Final 10,000-Episode Test Evaluation ---
+    best_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)
+    model.load_state_dict(best_ckpt["model_state_dict"])
+    print(f"\n>>> Evaluating Best Checkpoint (Epoch {best_ckpt['epoch']}, Val {best_ckpt['best_val_acc']:.2f}%) on 10k Test...")
+
+    test_sampler = EpisodicBatchSampler(test_set.labels, test_set.base_names, n_way, n_shot, n_query, int(cfg.task.test_episodes))
+    test_loader = DataLoader(test_set, batch_sampler=test_sampler, collate_fn=collate_episodic, num_workers=num_workers, pin_memory=True)
+    test_acc, test_ci = evaluate_1nn(model, test_loader, n_way, n_shot, n_query, device, shuffle_graphs=False)
+    print(f"FINAL 10k TEST ({sh_mode}): {test_acc:.2f}% ± {test_ci:.2f}%")
+
+    if sh_mode != "ctrl":
+        null_acc, null_ci = evaluate_1nn(model, test_loader, n_way, n_shot, n_query, device, shuffle_graphs=True)
+        print(f"NULL-GRAPH 10k TEST ({sh_mode}, shuffled G1): {null_acc:.2f}% ± {null_ci:.2f}% (Delta: {null_acc - test_acc:+.2f}%)")
+
+
+if __name__ == "__main__":
+    main()

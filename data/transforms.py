@@ -141,16 +141,25 @@ class NormalizeShockGraph(BaseTransform):
 
         return data
 
-
-def get_vision_transform(cfg):
+def get_vision_transform(cfg, train_jitter=False):
     """Reads vision normalization stats directly from the nested dataset config."""
-    return transforms.Compose([
+    t_list = []
+    if train_jitter:
+        t_list.extend([
+            transforms.RandomApply(
+                [transforms.ColorJitter(brightness=0.3, contrast=0.3, saturation=0.3, hue=0.1)],
+                p=0.8,
+            ),
+            transforms.RandomGrayscale(p=0.2),
+        ])
+    t_list.extend([
         transforms.ToTensor(),
         transforms.Normalize(
             mean=cfg.dataset.vision.mean,
-            std=cfg.dataset.vision.std
-        )
+            std=cfg.dataset.vision.std,
+        ),
     ])
+    return transforms.Compose(t_list)
 
 
 def get_graph_transform(cfg):
