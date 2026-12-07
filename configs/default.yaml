@@ -73,6 +73,10 @@ training:
   backbone_lr: 0.00002          # Stage 2 GMN GINE backbone LR (2e-5)
   matching_lr: 0.0005           # Stage 2 GMN matching head LR (5e-4)
   vision_lr: 0.00001            # Stage 2 unfrozen ResNet-12 LR (1e-5)
+  vision_stage_lrs: null        # Optional [S1, S2, S3, S4] SGD LRs (null = use vision_lr)
+  vision_l2_sp: 0.0             # L2-SP weight tether to pretrained V1 (0.0 = off)
+  vision_warmup_epochs: 0       # Keep unfrozen CNN frozen for first N epochs
+  train_jitter: false           # Online ColorJitter + RandomGrayscale on train_set only
   co_train_alpha: 0.5           # Auxiliary GNN-branch co-training loss weight
   weight_decay: 0.001           # AdamW weight decay
   save_dir: "experiments"
