@@ -109,17 +109,36 @@ def main(cfg: DictConfig):
 
     # Read Shapify CLI overrides (+shapify.*)
     sh_mode = str(OmegaConf.select(cfg, "shapify.mode", default="pre_s4_splat")).lower()
+    from_scratch = bool(OmegaConf.select(cfg, "shapify.from_scratch", default=False))
     unfreeze = OmegaConf.select(cfg, "shapify.unfreeze_stages", default=[4])
     g1_ckpt = OmegaConf.select(
         cfg,
         "shapify.g1_ckpt",
         default="experiments/ps_repro_clean_600ep/stage1_gen2_dkd/checkpoints/best_model.pth",
     )
-    cnn_lr = float(OmegaConf.select(cfg, "shapify.cnn_lr", default=1e-4))
-    adapter_lr = float(OmegaConf.select(cfg, "shapify.adapter_lr", default=1e-3))
-    l2_sp_lambda = float(OmegaConf.select(cfg, "shapify.l2_sp", default=1e-2))
+    gnn_drop_p = float(OmegaConf.select(cfg, "shapify.gnn_drop_p", default=0.0))
+    alpha_init = float(
+        OmegaConf.select(cfg, "shapify.alpha_init", default=0.1 if from_scratch else 0.0)
+    )
+    cnn_lr = float(
+        OmegaConf.select(cfg, "shapify.cnn_lr", default=0.1 if from_scratch else 1e-4)
+    )
+    adapter_lr = float(
+        OmegaConf.select(cfg, "shapify.adapter_lr", default=0.1 if from_scratch else 1e-3)
+    )
+    weight_decay = float(OmegaConf.select(cfg, "shapify.weight_decay", default=5e-4))
+    l2_sp_lambda = float(
+        OmegaConf.select(cfg, "shapify.l2_sp", default=0.0 if from_scratch else 1e-2)
+    )
     cosine_scale = float(OmegaConf.select(cfg, "shapify.cosine_scale", default=16.0))
     use_jitter = bool(OmegaConf.select(cfg, "shapify.train_jitter", default=True))
+    use_re = bool(OmegaConf.select(cfg, "shapify.random_erasing", default=False))
+    val_every = int(
+        OmegaConf.select(cfg, "shapify.val_every", default=2 if from_scratch else 1)
+    )
+    warmup_epochs = int(
+        OmegaConf.select(cfg, "shapify.warmup_epochs", default=5 if from_scratch else 0)
+    )
 
     epochs = int(cfg.training.epochs)
     batch_size = int(cfg.training.batch_size)
@@ -130,11 +149,10 @@ def main(cfg: DictConfig):
 
     ds_modality = "vision" if sh_mode == "ctrl" else "multimodal"
     g_tf = get_graph_transform(cfg) if ds_modality == "multimodal" else None
-    v_tf_train = get_vision_transform(cfg, train_jitter=use_jitter)
-    v_tf_eval = get_vision_transform(cfg, train_jitter=False)
+    v_tf_train = get_vision_transform(cfg, train_jitter=use_jitter, random_erasing=use_re)
+    v_tf_eval = get_vision_transform(cfg, train_jitter=False, random_erasing=False)
 
     train_set = MultimodalFSLDataset(cfg.dataset, modality=ds_modality, split="train", vision_transform=v_tf_train, graph_transform=g_tf)
-    train_set_clean = MultimodalFSLDataset(cfg.dataset, modality=ds_modality, split="train", vision_transform=v_tf_eval, graph_transform=g_tf)
     val_set = MultimodalFSLDataset(cfg.dataset, modality=ds_modality, split="val", vision_transform=v_tf_eval, graph_transform=g_tf)
     test_set = MultimodalFSLDataset(cfg.dataset, modality=ds_modality, split="test", vision_transform=v_tf_eval, graph_transform=g_tf)
 
@@ -143,11 +161,6 @@ def main(cfg: DictConfig):
         train_set, batch_size=batch_size, sampler=train_sampler, drop_last=True,
         num_workers=num_workers, collate_fn=collate_pretrain, pin_memory=True,
         persistent_workers=(num_workers > 0), worker_init_fn=seed_worker,
-    )
-    init_loader = DataLoader(
-        train_set_clean, batch_size=batch_size,
-        sampler=BaseImageRandomAugSampler(train_set_clean.labels, train_set_clean.base_names, shuffle=False),
-        num_workers=num_workers, collate_fn=collate_pretrain, pin_memory=True,
     )
 
     n_way, n_shot, n_query = int(cfg.task.n_way), int(cfg.task.n_shot), int(cfg.task.n_query)
@@ -162,34 +175,73 @@ def main(cfg: DictConfig):
     random.setstate(rng_py)
     val_loader = DataLoader(val_set, batch_sampler=fixed_val_eps, collate_fn=collate_episodic, num_workers=num_workers, pin_memory=True)
 
-    model = ShapifyVisionModel(cfg, mode=sh_mode, unfreeze_stages=unfreeze, g1_ckpt_path=g1_ckpt).to(device)
+    model = ShapifyVisionModel(
+        cfg,
+        mode=sh_mode,
+        unfreeze_stages=unfreeze,
+        g1_ckpt_path=g1_ckpt,
+        from_scratch=from_scratch,
+        gnn_drop_p=gnn_drop_p,
+        alpha_init=alpha_init,
+    ).to(device)
     classifier = NormalizedLinear(model.out_dim, int(cfg.dataset.num_classes), scale=cosine_scale).to(device)
-    init_classifier_from_v1_means(model, classifier, init_loader, int(cfg.dataset.num_classes), device)
 
-    # Parameter groups: SGD with L2-SP (wd=0) on CNN, standard wd=5e-4 on Adapter + Classifier
+    if not from_scratch:
+        train_set_clean = MultimodalFSLDataset(cfg.dataset, modality=ds_modality, split="train", vision_transform=v_tf_eval, graph_transform=g_tf)
+        init_loader = DataLoader(
+            train_set_clean, batch_size=batch_size,
+            sampler=BaseImageRandomAugSampler(train_set_clean.labels, train_set_clean.base_names, shuffle=False),
+            num_workers=num_workers, collate_fn=collate_pretrain, pin_memory=True,
+        )
+        init_classifier_from_v1_means(model, classifier, init_loader, int(cfg.dataset.num_classes), device)
+
     cnn_params = [p for p in model.cnn.parameters() if p.requires_grad]
-    fresh_params = list(classifier.parameters())
-    if model.adapter is not None:
-        fresh_params += [p for p in model.adapter.parameters() if p.requires_grad]
+    fresh_params = list(classifier.parameters()) + [
+        p for p in model.adapters.parameters() if p.requires_grad
+    ]
 
-    optimizer = optim.SGD(
-        [
-            {"params": cnn_params, "lr": cnn_lr, "weight_decay": 0.0},
-            {"params": fresh_params, "lr": adapter_lr, "weight_decay": 5e-4},
-        ],
-        momentum=0.9,
-        nesterov=True,
-    )
-    scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
+    if from_scratch:
+        optimizer = optim.SGD(
+            [{"params": cnn_params + fresh_params, "lr": cnn_lr, "weight_decay": weight_decay}],
+            momentum=0.9,
+            nesterov=True,
+        )
+        if warmup_epochs > 0:
+            warmup_sched = optim.lr_scheduler.LinearLR(
+                optimizer, start_factor=0.1, end_factor=1.0, total_iters=warmup_epochs
+            )
+            cosine_sched = optim.lr_scheduler.CosineAnnealingLR(
+                optimizer, T_max=max(1, epochs - warmup_epochs), eta_min=1e-5
+            )
+            scheduler = optim.lr_scheduler.SequentialLR(
+                optimizer, schedulers=[warmup_sched, cosine_sched], milestones=[warmup_epochs]
+            )
+        else:
+            scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-5)
+    else:
+        optimizer = optim.SGD(
+            [
+                {"params": cnn_params, "lr": cnn_lr, "weight_decay": 0.0},
+                {"params": fresh_params, "lr": adapter_lr, "weight_decay": weight_decay},
+            ],
+            momentum=0.9,
+            nesterov=True,
+        )
+        scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
+
     criterion = nn.CrossEntropyLoss()
 
-    # Epoch-0 sanity check (must match V1 bit-for-bit)
-    ep0_val, ep0_ci = evaluate_1nn(model, val_loader, n_way, n_shot, n_query, device)
-    best_val_acc = ep0_val
-    torch.save({"epoch": 0, "model_state_dict": model.state_dict(), "best_val_acc": best_val_acc}, ckpt_path)
+    best_val_acc = 0.0
     print("=" * 80)
-    print(f"  SHAPIFY PRETRAIN | mode={sh_mode} | unfreeze={list(unfreeze)} | jitter={use_jitter} | L2-SP={l2_sp_lambda}")
-    print(f"  Epoch 000/{epochs:03d} | Locked Val Global 1-NN: {ep0_val:.2f}% ± {ep0_ci:.2f}% (V1 Baseline)")
+    print(
+        f"  SHAPIFY PRETRAIN | mode={sh_mode} | from_scratch={from_scratch} | "
+        f"gnn_drop={gnn_drop_p} | jitter={use_jitter} | rand_erase={use_re} | L2-SP={l2_sp_lambda}"
+    )
+    if not from_scratch:
+        ep0_val, ep0_ci = evaluate_1nn(model, val_loader, n_way, n_shot, n_query, device)
+        best_val_acc = ep0_val
+        torch.save({"epoch": 0, "model_state_dict": model.state_dict(), "best_val_acc": best_val_acc}, ckpt_path)
+        print(f"  Epoch 000/{epochs:03d} | Locked Val Global 1-NN: {ep0_val:.2f}% ± {ep0_ci:.2f}% (V1 Baseline)")
     print("=" * 80)
 
     for epoch in range(1, epochs + 1):
@@ -197,7 +249,7 @@ def main(cfg: DictConfig):
         classifier.train()
         losses, accs = [], []
 
-        for imgs, graphs, targets in tqdm(train_loader, desc=f"Ep {epoch:02d}/{epochs:02d}", leave=False):
+        for imgs, graphs, targets in tqdm(train_loader, desc=f"Ep {epoch:03d}/{epochs:03d}", leave=False):
             imgs = imgs.to(device, non_blocking=True)
             targets = targets.to(device, non_blocking=True)
             if graphs is not None:
@@ -207,31 +259,36 @@ def main(cfg: DictConfig):
             feats = model.forward_features(imgs, graphs)
             logits = classifier(feats)
             ce_loss = criterion(logits, targets)
-            loss = ce_loss + l2_sp_lambda * model.l2_sp_loss()
+            loss = ce_loss + (l2_sp_lambda * model.l2_sp_loss() if l2_sp_lambda > 0.0 else 0.0)
             loss.backward()
-            torch.nn.utils.clip_grad_norm_(cnn_params + fresh_params, max_norm=2.0)
+            if not from_scratch:
+                torch.nn.utils.clip_grad_norm_(cnn_params + fresh_params, max_norm=2.0)
             optimizer.step()
 
             losses.append(ce_loss.item())
             accs.append((logits.argmax(dim=-1) == targets).float().mean().item() * 100.0)
 
         scheduler.step()
-        val_acc, val_ci = evaluate_1nn(model, val_loader, n_way, n_shot, n_query, device)
-        alpha_str = ""
-        if model.adapter is not None and hasattr(model.adapter, "alpha"):
-            alpha_str = f" | tanh(a)={torch.tanh(model.adapter.alpha).item():.4f}"
-        print(
-            f"Epoch {epoch:03d}/{epochs:03d} | CE: {np.mean(losses):.4f} | "
-            f"Train: {np.mean(accs):.2f}% | Locked Val: {val_acc:.2f}% ± {val_ci:.2f}% | "
-            f"LR: {optimizer.param_groups[0]['lr']:.6f}{alpha_str}"
-        )
-        if val_acc > best_val_acc:
-            best_val_acc = val_acc
-            torch.save(
-                {"epoch": epoch, "model_state_dict": model.state_dict(), "best_val_acc": best_val_acc},
-                ckpt_path,
+        do_val = (epoch % val_every == 0) or (epoch == epochs)
+        if do_val:
+            val_acc, val_ci = evaluate_1nn(model, val_loader, n_way, n_shot, n_query, device)
+            print(
+                f"Epoch {epoch:03d}/{epochs:03d} | CE: {np.mean(losses):.4f} | "
+                f"Train: {np.mean(accs):.2f}% | Locked Val: {val_acc:.2f}% ± {val_ci:.2f}% | "
+                f"LR: {optimizer.param_groups[0]['lr']:.5f}{model.alpha_summary()}"
             )
-            print(f"  -> [SAVED NEW BEST] Locked Val: {best_val_acc:.2f}%")
+            if val_acc > best_val_acc:
+                best_val_acc = val_acc
+                torch.save(
+                    {"epoch": epoch, "model_state_dict": model.state_dict(), "best_val_acc": best_val_acc},
+                    ckpt_path,
+                )
+                print(f"  -> [SAVED NEW BEST] Locked Val: {best_val_acc:.2f}%")
+        elif epoch % 10 == 0:
+            print(
+                f"Epoch {epoch:03d}/{epochs:03d} | CE: {np.mean(losses):.4f} | "
+                f"Train: {np.mean(accs):.2f}% | LR: {optimizer.param_groups[0]['lr']:.5f}"
+            )
 
     # --- Final 10,000-Episode Test Evaluation ---
     best_ckpt = torch.load(ckpt_path, map_location="cpu", weights_only=False)

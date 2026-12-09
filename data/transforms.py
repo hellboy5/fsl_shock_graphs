@@ -141,7 +141,7 @@ class NormalizeShockGraph(BaseTransform):
 
         return data
 
-def get_vision_transform(cfg, train_jitter=False):
+def get_vision_transform(cfg, train_jitter=False, random_erasing=False):
     """Reads vision normalization stats directly from the nested dataset config."""
     t_list = []
     if train_jitter:
@@ -159,6 +159,12 @@ def get_vision_transform(cfg, train_jitter=False):
             std=cfg.dataset.vision.std,
         ),
     ])
+    if random_erasing:
+        t_list.append(
+            transforms.RandomErasing(
+                p=0.5, scale=(0.02, 0.25), ratio=(0.3, 3.3), value=0.0
+            )
+        )
     return transforms.Compose(t_list)
 
 
