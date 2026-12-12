@@ -13,8 +13,17 @@ class MultimodalFSLDataset(Dataset):
       - In-memory set resolution: Eliminates slow network stat/exists calls on HPC storage.
       - Modality-aware bypass: Skips image discovery completely when modality == 'graph'.
       - Suffix-agnostic pairing: Robust to arbitrary graph naming conventions and image extensions.
+      - Dual-Batch support: Resolves original full-res .jpg for online cropping in GNN-dropped slots.
     """
-    def __init__(self, cfg, modality: str, split='train', vision_transform=None, graph_transform=None):
+    def __init__(
+        self,
+        cfg,
+        modality: str,
+        split='train',
+        vision_transform=None,
+        graph_transform=None,
+        crop_vision_transform=None,
+    ):
         super().__init__(root=None, transform=None, pre_transform=None)
         
         self.cfg = cfg
@@ -24,6 +33,7 @@ class MultimodalFSLDataset(Dataset):
         
         self.vision_transform = vision_transform
         self.graph_transform = graph_transform
+        self.crop_vision_transform = crop_vision_transform
 
         # Load file paths and index the split
         self.samples = self._load_and_group_files()
@@ -112,18 +122,29 @@ class MultimodalFSLDataset(Dataset):
                 else:
                     base_name = fname.split('_')[0].split('.')[0]
 
+                # Resolve original full-resolution .jpg for Dual-Batch online cropping
+                raw_img_path = img_path
+                if self.modality in ['multimodal', 'vision']:
+                    for ext in ['.jpg', '.jpeg', '.JPG', '.JPEG']:
+                        cand = base_name + ext
+                        if cand in class_files_set:
+                            raw_img_path = os.path.join(class_path, cand)
+                            break
+
                 samples.append({
                     'class_idx': class_idx,
                     'class_name': class_name,
                     'base_name': base_name,
                     'graph_path': pt_path,
-                    'image_path': img_path
+                    'image_path': img_path,
+                    'raw_image_path': raw_img_path,
                 })
 
         # Deterministic sort for multi-worker DataLoader reproducibility
         samples.sort(key=lambda s: s['graph_path'])
         
-        print(f"[{self.split.upper()} Set] Indexed {len(samples):,} graphs (Mode: {mode_str}).")
+        raw_cnt = sum(1 for s in samples if s['raw_image_path'] and s['raw_image_path'] != s['image_path'])
+        print(f"[{self.split.upper()} Set] Indexed {len(samples):,} graphs (Mode: {mode_str} | Raw JPGs: {raw_cnt:,}).")
         return samples
     
     def len(self):
@@ -147,10 +168,17 @@ class MultimodalFSLDataset(Dataset):
             if sample['image_path'] is None or not os.path.exists(sample['image_path']):
                 raise FileNotFoundError(f"Image not found at {sample['image_path']}.")
                 
-            image = Image.open(sample['image_path']).convert('RGB')
+            with Image.open(sample['image_path']) as im:
+                image = im.convert('RGB')
             if self.vision_transform is not None:
                 data.x_img = self.vision_transform(image)
             else:
                 raise ValueError("vision_transform cannot be None when modality includes vision.")
+
+            if self.crop_vision_transform is not None:
+                raw_path = sample.get('raw_image_path') or sample['image_path']
+                with Image.open(raw_path) as im:
+                    raw_image = im.convert('RGB')
+                data.x_img_crop = self.crop_vision_transform(raw_image)
                 
         return data

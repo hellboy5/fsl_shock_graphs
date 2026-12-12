@@ -98,13 +98,14 @@ class GlobalFiLMAdapter(nn.Module):
 
 class ShapifyVisionModel(nn.Module):
     """
-    ResNet-12 (pretrained or from-scratch) + optional frozen G1 injection:
-      - mode='ctrl'         : No G1 (CNN control)
-      - mode='post_s4_splat': Medial-Radius Splat after Stage 4 (640 x 5 x 5)
-      - mode='pre_s4_splat' : Medial-Radius Splat after Stage 3 (320 x 10 x 10) -> Stage 4
-      - mode='pre_s4_film'  : Global FiLM after Stage 3 (320 x 10 x 10) -> Stage 4
-      - mode='pre_s4_both'  : Splat + Global FiLM after Stage 3 (320 x 10 x 10) -> Stage 4
-      - mode='multistage'   : Pre-S3 Splat (160 x 21 x 21) + Pre-S4 Both (320 x 10 x 10)
+    ResNet-12 (pretrained or from-scratch) + optional G1 injection:
+      - mode='ctrl'          : No G1 (CNN control)
+      - mode='post_s4_splat' : Medial-Radius Splat after Stage 4 (640 x 5 x 5)
+      - mode='pre_s4_splat'  : Medial-Radius Splat after Stage 3 (320 x 10 x 10) -> Stage 4
+      - mode='pre_s4_film'   : Global FiLM after Stage 3 (320 x 10 x 10) -> Stage 4
+      - mode='pre_s4_both'   : Splat + Global FiLM after Stage 3 (320 x 10 x 10) -> Stage 4
+      - mode='pre_s3s4_splat': Pre-S3 Splat (160 x 21 x 21) + Pre-S4 Splat (320 x 10 x 10)
+      - mode='multistage'    : Pre-S3 Splat (160 x 21 x 21) + Pre-S4 Both (320 x 10 x 10)
     """
     VALID_MODES = (
         "ctrl",
@@ -112,6 +113,7 @@ class ShapifyVisionModel(nn.Module):
         "pre_s4_splat",
         "pre_s4_film",
         "pre_s4_both",
+        "pre_s3s4_splat",
         "multistage",
     )
 
@@ -134,7 +136,6 @@ class ShapifyVisionModel(nn.Module):
         self.unfreeze_stages = tuple(int(s) for s in unfreeze_stages)
 
         # 1. Vision Backbone (ResNet-12)
-        # DropBlock=0.9 is standard for from-scratch ResNet-12; 1.0 for fine-tuning
         self.cnn = resnet12(keep_prob=0.9 if self.from_scratch else 1.0)
         self.avgpool = nn.AdaptiveAvgPool2d((1, 1))
         self.out_dim = 640
@@ -175,8 +176,9 @@ class ShapifyVisionModel(nn.Module):
                 f"in stages {self.unfreeze_stages} (all BN frozen)."
             )
 
-        # 2. Frozen Pure-Shape G1 + Shapify Adapters
+        # 2. Pure-Shape G1 + Shapify Adapters
         self.gnn = None
+        self.gnn_unfrozen = False
         self.adapters = nn.ModuleDict()
         if self.mode != "ctrl":
             if not g1_ckpt_path:
@@ -227,6 +229,13 @@ class ShapifyVisionModel(nn.Module):
                 self.adapters["s4_film"] = GlobalFiLMAdapter(
                     gnn_dim=gnn_dim, cnn_channels=320, alpha_init=alpha_init
                 )
+            elif self.mode == "pre_s3s4_splat":
+                self.adapters["s3_splat"] = MedialRadiusSplatAdapter(
+                    gnn_dim=gnn_dim, cnn_channels=160, alpha_init=alpha_init
+                )
+                self.adapters["s4_splat"] = MedialRadiusSplatAdapter(
+                    gnn_dim=gnn_dim, cnn_channels=320, alpha_init=alpha_init
+                )
             elif self.mode == "multistage":
                 self.adapters["s3_splat"] = MedialRadiusSplatAdapter(
                     gnn_dim=gnn_dim, cnn_channels=160, alpha_init=alpha_init
@@ -237,6 +246,14 @@ class ShapifyVisionModel(nn.Module):
                 self.adapters["s4_film"] = GlobalFiLMAdapter(
                     gnn_dim=gnn_dim, cnn_channels=320, alpha_init=alpha_init
                 )
+
+    def unfreeze_gnn(self):
+        """Enables gradients on G1 while keeping G1 BN/Dropout in .eval()."""
+        if self.gnn is not None and not self.gnn_unfrozen:
+            for p in self.gnn.parameters():
+                p.requires_grad = True
+            self.gnn_unfrozen = True
+            print("--> [Shapify] Unfroze G1 parameters (G1 BN kept in .eval()).")
 
     def train(self, mode: bool = True):
         """Keeps G1 strictly in .eval(); freezes CNN BN/DropBlock only during fine-tuning."""
@@ -290,14 +307,19 @@ class ShapifyVisionModel(nn.Module):
             return (torch.rand(batch_size, 1, 1, 1, device=device) >= self.gnn_drop_p).to(dtype)
         return None
 
-    def forward_features(self, images, graph_batch=None):
+    def forward_features(self, images, graph_batch=None, images_crop=None):
         B = images.size(0)
         h_pool, h_nodes = None, None
         drop_mask = None
         if self.mode != "ctrl":
-            with torch.no_grad():
+            if self.gnn_unfrozen and self.training:
                 h_pool, h_nodes = self.gnn(graph_batch, return_nodes=True)
+            else:
+                with torch.no_grad():
+                    h_pool, h_nodes = self.gnn(graph_batch, return_nodes=True)
             drop_mask = self._sample_gnn_drop_mask(B, images.device, images.dtype)
+            if drop_mask is not None and images_crop is not None:
+                images = torch.where(drop_mask.bool(), images, images_crop)
 
         f1 = self.cnn.layer1(images)
         f2 = self.cnn.layer2(f1)

@@ -15,7 +15,7 @@ from tqdm import tqdm
 
 from data.dataset import MultimodalFSLDataset
 from data.samplers import BaseImageRandomAugSampler, EpisodicBatchSampler
-from data.transforms import get_graph_transform, get_vision_transform
+from data.transforms import get_dual_crop_transform, get_graph_transform, get_vision_transform
 from models.shapify import ShapifyVisionModel
 
 
@@ -35,10 +35,14 @@ def seed_worker(worker_id):
 def collate_pretrain(data_list):
     targets = torch.tensor([d.y.item() for d in data_list], dtype=torch.long)
     imgs = torch.stack([d.x_img for d in data_list], dim=0)
+    has_crop = hasattr(data_list[0], "x_img_crop")
+    imgs_crop = torch.stack([d.x_img_crop for d in data_list], dim=0) if has_crop else None
     for d in data_list:
         del d.x_img
+        if has_crop:
+            del d.x_img_crop
     graphs = Batch.from_data_list(data_list) if hasattr(data_list[0], "edge_index") else None
-    return imgs, graphs, targets
+    return imgs, imgs_crop, graphs, targets
 
 
 def collate_episodic(data_list):
@@ -66,7 +70,7 @@ def init_classifier_from_v1_means(model, classifier, train_loader, num_classes, 
     model.eval()
     sums = torch.zeros(num_classes, model.out_dim, device=device)
     counts = torch.zeros(num_classes, 1, device=device)
-    for imgs, graphs, targets in tqdm(train_loader, desc="Init V1 Class Means", leave=False):
+    for imgs, _, graphs, targets in tqdm(train_loader, desc="Init V1 Class Means", leave=False):
         imgs = imgs.to(device, non_blocking=True)
         targets = targets.to(device, non_blocking=True)
         if graphs is not None:
@@ -133,6 +137,9 @@ def main(cfg: DictConfig):
     cosine_scale = float(OmegaConf.select(cfg, "shapify.cosine_scale", default=16.0))
     use_jitter = bool(OmegaConf.select(cfg, "shapify.train_jitter", default=True))
     use_re = bool(OmegaConf.select(cfg, "shapify.random_erasing", default=False))
+    use_dual_crop = bool(OmegaConf.select(cfg, "shapify.dual_batch_crop", default=False))
+    unfreeze_gnn_epoch = int(OmegaConf.select(cfg, "shapify.unfreeze_gnn_epoch", default=0))
+    gnn_lr = float(OmegaConf.select(cfg, "shapify.gnn_lr", default=2e-5))
     val_every = int(
         OmegaConf.select(cfg, "shapify.val_every", default=2 if from_scratch else 1)
     )
@@ -150,9 +157,21 @@ def main(cfg: DictConfig):
     ds_modality = "vision" if sh_mode == "ctrl" else "multimodal"
     g_tf = get_graph_transform(cfg) if ds_modality == "multimodal" else None
     v_tf_train = get_vision_transform(cfg, train_jitter=use_jitter, random_erasing=use_re)
+    v_tf_crop = (
+        get_dual_crop_transform(cfg, train_jitter=use_jitter, random_erasing=use_re)
+        if use_dual_crop
+        else None
+    )
     v_tf_eval = get_vision_transform(cfg, train_jitter=False, random_erasing=False)
 
-    train_set = MultimodalFSLDataset(cfg.dataset, modality=ds_modality, split="train", vision_transform=v_tf_train, graph_transform=g_tf)
+    train_set = MultimodalFSLDataset(
+        cfg.dataset,
+        modality=ds_modality,
+        split="train",
+        vision_transform=v_tf_train,
+        graph_transform=g_tf,
+        crop_vision_transform=v_tf_crop,
+    )
     val_set = MultimodalFSLDataset(cfg.dataset, modality=ds_modality, split="val", vision_transform=v_tf_eval, graph_transform=g_tf)
     test_set = MultimodalFSLDataset(cfg.dataset, modality=ds_modality, split="test", vision_transform=v_tf_eval, graph_transform=g_tf)
 
@@ -229,13 +248,21 @@ def main(cfg: DictConfig):
         )
         scheduler = optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=epochs, eta_min=1e-6)
 
+    gnn_optimizer, gnn_scheduler = None, None
+    if unfreeze_gnn_epoch > 0 and model.gnn is not None:
+        gnn_optimizer = optim.AdamW(model.gnn.parameters(), lr=gnn_lr, weight_decay=1e-4)
+        gnn_scheduler = optim.lr_scheduler.CosineAnnealingLR(
+            gnn_optimizer, T_max=max(1, epochs - unfreeze_gnn_epoch + 1), eta_min=1e-6
+        )
+
     criterion = nn.CrossEntropyLoss()
 
     best_val_acc = 0.0
     print("=" * 80)
     print(
         f"  SHAPIFY PRETRAIN | mode={sh_mode} | from_scratch={from_scratch} | "
-        f"gnn_drop={gnn_drop_p} | jitter={use_jitter} | rand_erase={use_re} | L2-SP={l2_sp_lambda}"
+        f"gnn_drop={gnn_drop_p} | dual_crop={use_dual_crop} | unfreeze_gnn_ep={unfreeze_gnn_epoch} | "
+        f"jitter={use_jitter} | rand_erase={use_re} | L2-SP={l2_sp_lambda}"
     )
     if not from_scratch:
         ep0_val, ep0_ci = evaluate_1nn(model, val_loader, n_way, n_shot, n_query, device)
@@ -245,30 +272,45 @@ def main(cfg: DictConfig):
     print("=" * 80)
 
     for epoch in range(1, epochs + 1):
+        if unfreeze_gnn_epoch > 0 and epoch == unfreeze_gnn_epoch:
+            model.unfreeze_gnn()
+
         model.train()
         classifier.train()
         losses, accs = [], []
 
-        for imgs, graphs, targets in tqdm(train_loader, desc=f"Ep {epoch:03d}/{epochs:03d}", leave=False):
+        for imgs, imgs_crop, graphs, targets in tqdm(train_loader, desc=f"Ep {epoch:03d}/{epochs:03d}", leave=False):
             imgs = imgs.to(device, non_blocking=True)
+            imgs_crop = imgs_crop.to(device, non_blocking=True) if imgs_crop is not None else None
             targets = targets.to(device, non_blocking=True)
             if graphs is not None:
                 graphs = graphs.to(device, non_blocking=True)
 
             optimizer.zero_grad(set_to_none=True)
-            feats = model.forward_features(imgs, graphs)
+            if gnn_optimizer is not None and model.gnn_unfrozen:
+                gnn_optimizer.zero_grad(set_to_none=True)
+
+            feats = model.forward_features(imgs, graphs, images_crop=imgs_crop)
             logits = classifier(feats)
             ce_loss = criterion(logits, targets)
             loss = ce_loss + (l2_sp_lambda * model.l2_sp_loss() if l2_sp_lambda > 0.0 else 0.0)
             loss.backward()
+
             if not from_scratch:
                 torch.nn.utils.clip_grad_norm_(cnn_params + fresh_params, max_norm=2.0)
             optimizer.step()
+
+            if gnn_optimizer is not None and model.gnn_unfrozen:
+                torch.nn.utils.clip_grad_norm_(model.gnn.parameters(), max_norm=1.0)
+                gnn_optimizer.step()
 
             losses.append(ce_loss.item())
             accs.append((logits.argmax(dim=-1) == targets).float().mean().item() * 100.0)
 
         scheduler.step()
+        if gnn_scheduler is not None and model.gnn_unfrozen:
+            gnn_scheduler.step()
+
         do_val = (epoch % val_every == 0) or (epoch == epochs)
         if do_val:
             val_acc, val_ci = evaluate_1nn(model, val_loader, n_way, n_shot, n_query, device)
