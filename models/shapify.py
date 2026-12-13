@@ -126,6 +126,7 @@ class ShapifyVisionModel(nn.Module):
         from_scratch: bool = False,
         gnn_drop_p: float = 0.0,
         alpha_init: float = 0.0,
+        min_sigma_cells: float = 1.0,
     ):
         super().__init__()
         self.mode = str(mode).lower()
@@ -212,11 +213,11 @@ class ShapifyVisionModel(nn.Module):
             gnn_dim = self.gnn.out_dim  # 512
             if self.mode == "pre_s4_splat":
                 self.adapters["s4_splat"] = MedialRadiusSplatAdapter(
-                    gnn_dim=gnn_dim, cnn_channels=320, alpha_init=alpha_init
+                    gnn_dim=gnn_dim, cnn_channels=320, min_sigma_cells=min_sigma_cells, alpha_init=alpha_init
                 )
             elif self.mode == "post_s4_splat":
                 self.adapters["post_s4_splat"] = MedialRadiusSplatAdapter(
-                    gnn_dim=gnn_dim, cnn_channels=640, alpha_init=alpha_init
+                    gnn_dim=gnn_dim, cnn_channels=640, min_sigma_cells=min_sigma_cells, alpha_init=alpha_init
                 )
             elif self.mode == "pre_s4_film":
                 self.adapters["s4_film"] = GlobalFiLMAdapter(
@@ -224,24 +225,24 @@ class ShapifyVisionModel(nn.Module):
                 )
             elif self.mode == "pre_s4_both":
                 self.adapters["s4_splat"] = MedialRadiusSplatAdapter(
-                    gnn_dim=gnn_dim, cnn_channels=320, alpha_init=alpha_init
+                    gnn_dim=gnn_dim, cnn_channels=320, min_sigma_cells=min_sigma_cells, alpha_init=alpha_init
                 )
                 self.adapters["s4_film"] = GlobalFiLMAdapter(
                     gnn_dim=gnn_dim, cnn_channels=320, alpha_init=alpha_init
                 )
             elif self.mode == "pre_s3s4_splat":
                 self.adapters["s3_splat"] = MedialRadiusSplatAdapter(
-                    gnn_dim=gnn_dim, cnn_channels=160, alpha_init=alpha_init
+                    gnn_dim=gnn_dim, cnn_channels=160, min_sigma_cells=min_sigma_cells, alpha_init=alpha_init
                 )
                 self.adapters["s4_splat"] = MedialRadiusSplatAdapter(
-                    gnn_dim=gnn_dim, cnn_channels=320, alpha_init=alpha_init
+                    gnn_dim=gnn_dim, cnn_channels=320, min_sigma_cells=min_sigma_cells, alpha_init=alpha_init
                 )
             elif self.mode == "multistage":
                 self.adapters["s3_splat"] = MedialRadiusSplatAdapter(
-                    gnn_dim=gnn_dim, cnn_channels=160, alpha_init=alpha_init
+                    gnn_dim=gnn_dim, cnn_channels=160, min_sigma_cells=min_sigma_cells, alpha_init=alpha_init
                 )
                 self.adapters["s4_splat"] = MedialRadiusSplatAdapter(
-                    gnn_dim=gnn_dim, cnn_channels=320, alpha_init=alpha_init
+                    gnn_dim=gnn_dim, cnn_channels=320, min_sigma_cells=min_sigma_cells, alpha_init=alpha_init
                 )
                 self.adapters["s4_film"] = GlobalFiLMAdapter(
                     gnn_dim=gnn_dim, cnn_channels=320, alpha_init=alpha_init

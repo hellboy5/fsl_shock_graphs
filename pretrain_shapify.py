@@ -124,6 +124,7 @@ def main(cfg: DictConfig):
     alpha_init = float(
         OmegaConf.select(cfg, "shapify.alpha_init", default=0.1 if from_scratch else 0.0)
     )
+    min_sigma_cells = float(OmegaConf.select(cfg, "shapify.min_sigma_cells", default=1.0))
     cnn_lr = float(
         OmegaConf.select(cfg, "shapify.cnn_lr", default=0.1 if from_scratch else 1e-4)
     )
@@ -202,6 +203,7 @@ def main(cfg: DictConfig):
         from_scratch=from_scratch,
         gnn_drop_p=gnn_drop_p,
         alpha_init=alpha_init,
+        min_sigma_cells=min_sigma_cells,
     ).to(device)
     classifier = NormalizedLinear(model.out_dim, int(cfg.dataset.num_classes), scale=cosine_scale).to(device)
 
@@ -261,8 +263,8 @@ def main(cfg: DictConfig):
     print("=" * 80)
     print(
         f"  SHAPIFY PRETRAIN | mode={sh_mode} | from_scratch={from_scratch} | "
-        f"gnn_drop={gnn_drop_p} | dual_crop={use_dual_crop} | unfreeze_gnn_ep={unfreeze_gnn_epoch} | "
-        f"jitter={use_jitter} | rand_erase={use_re} | L2-SP={l2_sp_lambda}"
+        f"gnn_drop={gnn_drop_p} | min_sigma={min_sigma_cells} | dual_crop={use_dual_crop} | "
+        f"unfreeze_gnn_ep={unfreeze_gnn_epoch} | jitter={use_jitter} | rand_erase={use_re} | L2-SP={l2_sp_lambda}"
     )
     if not from_scratch:
         ep0_val, ep0_ci = evaluate_1nn(model, val_loader, n_way, n_shot, n_query, device)
