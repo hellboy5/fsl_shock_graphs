@@ -4,15 +4,23 @@ __pycache__/
 *$py.class
 .venv/
 venv/
+*.egg-info/
+.ipynb_checkpoints/
 
 # Data and Checkpoints (CRITICAL)
 data/mini_imagenet/
+data/tiered_imagenet/
+data/cub/
+data/cars/
 data/**/*.pth
 experiments/
 *.pth
 *.pt
 *.ckpt
 *.bin
+*.npz
+*.tar
+*.tar.gz
 
 # Preserve directory skeletons
 !checkpoints/**/.gitkeep
@@ -25,6 +33,7 @@ logs/
 # Hydra & Run Outputs
 .hydra/
 outputs/
+multirun/
 
 # OS and IDEs
 .DS_Store

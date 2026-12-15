@@ -8,16 +8,14 @@ from torch_geometric.transforms import BaseTransform
 class NormalizeShockGraph(BaseTransform):
     """
     Dual-Mode Normalization Transform for Shock Graphs.
-    
+
     Mode 1 (use_graph_local_norm=False) [DEFAULT]:
       - Scales spatial dimensions by global image size and diagonal.
-      - Log transforms skewed values.
-      - Standardizes using pre-calculated dataset-wide mean and std.
-      
+      - Log-transforms skewed values and standardizes with dataset-wide mean/std.
+
     Mode 2 (use_graph_local_norm=True):
-      - Scales every continuous feature by its local maximum within that specific graph.
-      - Applies log / log1p transforms to preserve fine-grained proportions.
-      - Bypasses global dataset-wide mean/std to preserve true scale invariance.
+      - Scales each continuous feature by its local maximum within that graph.
+      - Bypasses global dataset-wide mean/std to preserve scale invariance.
     """
     def __init__(self, image_size, node_mean, node_std, edge_mean, edge_std, use_graph_local_norm=False):
         super().__init__()
@@ -26,32 +24,27 @@ class NormalizeShockGraph(BaseTransform):
         self.area = self.image_size * self.image_size
         self.use_graph_local_norm = use_graph_local_norm
 
-        # Continuous node features: [x, y, t]
         self.node_mean = torch.tensor(list(node_mean), dtype=torch.float32)
         self.node_std = torch.tensor(list(node_std), dtype=torch.float32) + 1e-6
 
-        # Edge features: 14 dimensions
         self.edge_mean = torch.tensor(list(edge_mean), dtype=torch.float32)
         self.edge_std = torch.tensor(list(edge_std), dtype=torch.float32) + 1e-6
 
     def __call__(self, data):
         eps = 1e-6
 
-        # ===================================================================
         # 1. NODE NORMALIZATION (11 Dimensions)
-        # ===================================================================
         if data.x is not None and data.x.shape[0] > 0:
             x = data.x.clone()
             device = x.device
 
-            # Preserve raw image-space (x, y, r) in [-1, 1] grid_sample coords
+            # Preserve raw image-space (x, y, r) in [-1, 1] grid coordinates
             grid_x = (x[:, 0] / self.image_size) * 2.0 - 1.0
             grid_y = (x[:, 1] / self.image_size) * 2.0 - 1.0
-            grid_r = (x[:, 2].abs() / self.image_size) * 2.0  # radius in [-1, 1] grid units
+            grid_r = (x[:, 2].abs() / self.image_size) * 2.0
             data.pos_xyr = torch.stack([grid_x, grid_y, grid_r], dim=-1)
 
             if self.use_graph_local_norm:
-                # --- MODE 2: Per-Graph Normalization ---
                 center_x = x[:, 0].mean()
                 center_y = x[:, 1].mean()
                 x[:, 0] = x[:, 0] - center_x
@@ -62,9 +55,7 @@ class NormalizeShockGraph(BaseTransform):
 
                 local_t_max = x[:, 2].abs().max().clamp(min=eps)
                 x[:, 2] = torch.log(torch.clamp(x[:, 2] / local_t_max, min=0.0) + 1e-5)
-
             else:
-                # --- MODE 1: Dataset-Wide Normalization (Default / Untouched) ---
                 x[:, 0] = (x[:, 0] - (self.image_size / 2.0)) / self.image_size
                 x[:, 1] = (x[:, 1] - (self.image_size / 2.0)) / self.image_size
 
@@ -73,31 +64,25 @@ class NormalizeShockGraph(BaseTransform):
 
             data.x = x
 
-        # ===================================================================
         # 2. EDGE NORMALIZATION (14 Dimensions)
-        # ===================================================================
         if data.edge_attr is not None and data.edge_attr.shape[0] > 0:
             e = data.edge_attr.clone()
             device = e.device
 
             if self.use_graph_local_norm:
-                # --- MODE 2: Per-Graph Normalization ---
-                len_thick_idx = [0, 3, 6, 10, 11]
-                for idx in len_thick_idx:
+                for idx in (0, 3, 6, 10, 11):
                     local_max = e[:, idx].abs().max().clamp(min=eps)
                     e[:, idx] = torch.log(torch.clamp(e[:, idx] / local_max, min=0.0) + 1e-5)
 
                 local_area_max = e[:, 9].abs().max().clamp(min=eps)
                 e[:, 9] = torch.log(torch.clamp(e[:, 9] / local_area_max, min=0.0) + 1e-5)
 
-                curv_idx = [1, 4, 7]
-                for idx in curv_idx:
+                for idx in (1, 4, 7):
                     local_curv_max = e[:, idx].abs().max().clamp(min=eps)
                     scaled_curv = e[:, idx] / local_curv_max
                     e[:, idx] = scaled_curv.sign() * torch.log1p(scaled_curv.abs())
 
-                angle_idx = [2, 5, 8, 13]
-                for idx in angle_idx:
+                for idx in (2, 5, 8, 13):
                     local_angle_max = e[:, idx].abs().max().clamp(min=eps)
                     e[:, idx] = torch.log1p(torch.clamp(e[:, idx] / local_angle_max, min=0.0))
 
@@ -105,14 +90,11 @@ class NormalizeShockGraph(BaseTransform):
                 e[:, 12] = e[:, 12] / local_taper_max
 
                 data.edge_attr = e
-
             else:
-                # --- MODE 1: Dataset-Wide Normalization (Default / Untouched) ---
                 len_thick_idx = [0, 3, 6, 10, 11]
                 e[:, len_thick_idx] = torch.log(
                     torch.clamp(e[:, len_thick_idx] / self.diag, min=0.0) + 1e-5
                 )
-
                 e[:, 9] = torch.log(torch.clamp(e[:, 9] / self.area, min=0.0) + 1e-5)
 
                 curv_idx = [1, 4, 7]
@@ -128,15 +110,9 @@ class NormalizeShockGraph(BaseTransform):
         return data
 
 
-def get_vision_transform(cfg, train_jitter=False, random_erasing=False, spatial_crop=False):
+def get_vision_transform(cfg, train_jitter: bool = False, random_erasing: bool = False):
     """Reads vision normalization stats directly from the nested dataset config."""
     t_list = []
-    if spatial_crop:
-        img_size = int(cfg.dataset.vision.image_size)
-        t_list.extend([
-            transforms.RandomResizedCrop(img_size, scale=(0.08, 1.0)),
-            transforms.RandomHorizontalFlip(p=0.5),
-        ])
     if train_jitter:
         t_list.extend([
             transforms.RandomApply(
@@ -161,20 +137,10 @@ def get_vision_transform(cfg, train_jitter=False, random_erasing=False, spatial_
     return transforms.Compose(t_list)
 
 
-def get_dual_crop_transform(cfg, train_jitter=True, random_erasing=True):
-    """Online spatial crop + flip transform on the original full-res .jpg for GNN-dropped slots."""
-    return get_vision_transform(
-        cfg,
-        train_jitter=train_jitter,
-        random_erasing=random_erasing,
-        spatial_crop=True,
-    )
-
-
 def get_graph_transform(cfg):
     """
-    Instantiates the shock graph transform, automatically selecting 
-    coarse or uncoarse stats and checking the use_graph_local_norm flag.
+    Instantiates the shock graph transform, selecting coarse or uncoarse stats
+    and respecting `use_graph_local_norm`.
     """
     if hasattr(cfg.dataset, "graph") and cfg.dataset.graph is not None:
         g_cfg = cfg.dataset.graph
@@ -192,6 +158,6 @@ def get_graph_transform(cfg):
             node_std=stats.node_std,
             edge_mean=stats.edge_mean,
             edge_std=stats.edge_std,
-            use_graph_local_norm=use_graph_local_norm
+            use_graph_local_norm=use_graph_local_norm,
         )
     return None
