@@ -1,79 +1,91 @@
 # models/heads.py
-import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 
 
-class FewShotClassifier(nn.Module):
+class NormalizedLinear(nn.Module):
+    """Cosine-similarity classifier head for Stage-1 CE and DKD pretraining."""
+    def __init__(self, in_dim: int, num_classes: int, scale: float = 16.0):
+        super().__init__()
+        self.weight = nn.Parameter(torch.empty(num_classes, in_dim))
+        nn.init.xavier_uniform_(self.weight)
+        self.scale = float(scale)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x_n = F.normalize(x, p=2, dim=-1)
+        w_n = F.normalize(self.weight, p=2, dim=-1)
+        return self.scale * F.linear(x_n, w_n)
+
+
+class DistReconHead(nn.Module):
     """
-    Unified Metric Classification Head for Few-Shot Learning.
-    Supports Prototypical Networks (ProtoNet) and Matching Networks.
-    Incorporates learnable inverse temperature scaling (1/tau) for Cosine metrics.
+    Stage-2 Bidirectional Local Set-to-Set Reconstruction Distance Head.
+    Supports optional DeepEMD pairwise cross-reference foreground weighting.
+    Works identically on shock nodes (graph / multimodal) and 5x5 grids (vision).
     """
     def __init__(
-        self, 
-        method: str = 'protonet', 
-        distance: str = 'cosine', 
-        scale: float = 10.0, 
-        learnable_scale: bool = True     # Configured to match default.yaml
+        self,
+        attn_scale: float = 10.0,
+        logit_scale: float = 10.0,
+        use_deepemd_weights: bool = True,
     ):
         super().__init__()
-        self.method = method.lower()
-        self.distance = distance.lower()
-        self.learnable_scale = learnable_scale
-        
-        if self.learnable_scale:
-            # Initialize learnable scale in log-space (log(10.0) ≈ 2.3025)
-            # Parameterizing in log-space guarantees scale remains strictly positive
-            self.log_scale = nn.Parameter(
-                torch.tensor(np.log(scale), dtype=torch.float32)
-            )
-        else:
-            self.scale = scale
+        self.attn_scale = float(attn_scale)
+        self.logit_scale = float(logit_scale)
+        self.use_deepemd_weights = bool(use_deepemd_weights)
 
-    def forward(self, support, query, n_way, k_shot):
+    @staticmethod
+    def _pairwise_weights(tokens_a, mask_a, global_b):
+        """DeepEMD cross-reference foreground weighting: ReLU(z_u . s_bar) + 1e-3."""
+        # tokens_a: [A, K, D], global_b: [B, D] -> weights: [A, B, K]
+        w = torch.einsum("akd, bd -> abk", tokens_a, global_b)
+        w = F.relu(w) + 1e-3
+        w = w.masked_fill(~mask_a.unsqueeze(1), 0.0)
+        return w / w.sum(dim=-1, keepdim=True).clamp(min=1e-6)
+
+    def forward(self, global_emb, tokens, mask, n_way: int, k_shot: int):
         """
-        Computes metric logits between query embeddings and support prototypes.
-        
         Args:
-            support (Tensor): [N_way * K_shot, Feature_Dim] support embeddings.
-            query (Tensor): [N_way * Q_query, Feature_Dim] query embeddings.
-            n_way (int): Number of classes in the episode.
-            k_shot (int): Number of support samples per class.
-            
+            global_emb: [N_s + N_q, D]
+            tokens:     [N_s + N_q, K, D]
+            mask:       [N_s + N_q, K] bool
         Returns:
-            Tensor: Logits of shape [N_way * Q_query, N_way].
+            logits: [N_q, n_way]
         """
-        dim = support.size(-1)
+        n_support = n_way * k_shot
+        g_s = F.normalize(global_emb[:n_support], p=2, dim=-1)
+        g_q = F.normalize(global_emb[n_support:], p=2, dim=-1)
+        T_s = F.normalize(tokens[:n_support], p=2, dim=-1)
+        T_q = F.normalize(tokens[n_support:], p=2, dim=-1)
+        M_s = mask[:n_support]
+        M_q = mask[n_support:]
 
-        # Retrieve scale factor: exp(log_scale) clamped between 1.0 and 50.0 for stability
-        if self.learnable_scale:
-            effective_scale = torch.clamp(self.log_scale.exp(), min=1.0, max=50.0)
+        cos_sim = torch.einsum("qid, sjd -> qsij", T_q, T_s)
+        scores = cos_sim * self.attn_scale
+
+        A_q2s = torch.nan_to_num(
+            F.softmax(scores.masked_fill(~M_s.unsqueeze(0).unsqueeze(2), -1e9), dim=-1),
+            nan=0.0,
+        )
+        A_s2q = torch.nan_to_num(
+            F.softmax(scores.masked_fill(~M_q.unsqueeze(1).unsqueeze(3), -1e9), dim=-2),
+            nan=0.0,
+        )
+
+        err_q = (2.0 - 2.0 * (A_q2s * cos_sim).sum(dim=-1)).masked_fill(~M_q.unsqueeze(1), 0.0)
+        err_s = (2.0 - 2.0 * (A_s2q * cos_sim).sum(dim=-2)).masked_fill(~M_s.unsqueeze(0), 0.0)
+
+        if self.use_deepemd_weights:
+            w_q = self._pairwise_weights(T_q, M_q, g_s)          # [Q, S, K_q]
+            w_s = self._pairwise_weights(T_s, M_s, g_q).transpose(0, 1)  # [Q, S, K_s]
+            d_q2s = (w_q * err_q).sum(dim=-1)
+            d_s2q = (w_s * err_s).sum(dim=-1)
         else:
-            effective_scale = self.scale
+            d_q2s = err_q.sum(dim=-1) / M_q.sum(dim=-1, keepdim=True).clamp(min=1.0)
+            d_s2q = err_s.sum(dim=-1) / M_s.sum(dim=-1, keepdim=True).t().clamp(min=1.0)
 
-        if self.method == 'protonet':
-            # 1. Compute Class Prototypes (Averaging across K-shots)
-            # Shape: [N_way, Feature_Dim]
-            prototypes = support.view(n_way, k_shot, dim).mean(dim=1)
-            
-            # 2. L2 Normalization (Hypersphere Projection)
-            prototypes = F.normalize(prototypes, p=2, dim=-1)
-            query = F.normalize(query, p=2, dim=-1)
-
-            # 3. Distance Metric Evaluation
-            if self.distance == 'cosine':
-                # Cosine Similarity * Learnable Inverse Temperature
-                return effective_scale * torch.mm(query, prototypes.t())
-                
-            elif self.distance == 'euclidean':
-                # Squared Euclidean Distance * (effective_scale / 2.0)
-                dists = torch.cdist(query, prototypes, p=2) ** 2
-                return -(effective_scale / 2.0) * dists
-                
-            else:
-                raise ValueError(f"Distance metric '{self.distance}' is not supported.")
-                
-        else:
-            raise ValueError(f"Classifier method '{self.method}' is not supported.")
+        dist = 0.5 * (d_q2s + d_s2q)  # [Q, S]
+        if k_shot > 1:
+            dist = dist.view(dist.size(0), n_way, k_shot).mean(dim=-1)
+        return -self.logit_scale * dist
