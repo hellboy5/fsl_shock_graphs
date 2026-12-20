@@ -31,11 +31,11 @@ def build_model(model_cfg):
             min_sigma_cells=model_cfg.min_sigma_cells,
             dropblock_keep_prob=model_cfg.dropblock_keep_prob,
             unfreeze_gnn_epoch=model_cfg.unfreeze_gnn_epoch,
-            gnn_node_in_dim=model_cfg.gnn_node_in_dim,
-            gnn_edge_in_dim=model_cfg.gnn_edge_in_dim,
-            gnn_hidden_dim=model_cfg.gnn_hidden_dim,
-            gnn_num_layers=model_cfg.gnn_num_layers,
-            gnn_edge_prop_mode=model_cfg.gnn_edge_prop_mode,
+            gnn_node_in_dim=model_cfg.gnn.node_in_dim,
+            gnn_edge_in_dim=model_cfg.gnn.edge_in_dim,
+            gnn_hidden_dim=model_cfg.gnn.hidden_dim,
+            gnn_num_layers=model_cfg.gnn.num_layers,
+            gnn_edge_prop_mode=model_cfg.gnn.edge_prop_mode,
         )
     raise ValueError(f"Unsupported model.modality: '{modality}'")
 

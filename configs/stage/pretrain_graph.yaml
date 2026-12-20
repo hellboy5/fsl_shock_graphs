@@ -1,0 +1,10 @@
+defaults:
+  - pretrain_base
+  - _self_
+
+epochs: 600
+optimizer: "adamw"
+lr: 0.001
+weight_decay: 0.001
+cls_scale: 10.0
+grad_clip: 1.0

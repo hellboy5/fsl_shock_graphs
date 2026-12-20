@@ -1,412 +1,239 @@
 # train.py
 import os
-import random
-from data.dataset import MultimodalFSLDataset
-from data.samplers import EpisodicBatchSampler
-from data.transforms import get_graph_transform, get_vision_transform
-from models.multimodal_network import MultimodalFewShotNetwork
+import hydra
 import numpy as np
 import torch
 import torch.nn as nn
-import torch.optim as optim
+from omegaconf import DictConfig, OmegaConf
 from torch.utils.data import DataLoader
-from torch_geometric.data import Batch
+from tqdm import tqdm
+
+from data.dataset import MultimodalFSLDataset
+from data.samplers import EpisodicBatchSampler
+from data.transforms import get_graph_transform, get_vision_transform
+from models import DistReconHead, build_optimizers, l2_sp_loss, load_checkpoint
+from models.backbones.resnet12 import DropBlock
+from utils import (
+    build_locked_episodic_loader,
+    collate_multimodal,
+    seed_everything,
+    seed_worker,
+)
 
 
-def seed_worker(worker_id):
-  worker_seed = torch.initial_seed() % (2**32)
-  np.random.seed(worker_seed)
-  random.seed(worker_seed)
+@torch.no_grad()
+def evaluate_dist_recon(model, head, loader, n_way, k_shot, q_query, device):
+    model.eval()
+    head.eval()
+    accs = []
+    targets = torch.arange(n_way, device=device).repeat_interleave(q_query)
+    for imgs, graphs, _ in loader:
+        if imgs is not None:
+            imgs = imgs.to(device, non_blocking=True)
+        if graphs is not None:
+            graphs = graphs.to(device, non_blocking=True)
+        global_emb, tokens, mask = model.forward_features(
+            imgs=imgs, graphs=graphs, return_local=True
+        )
+        logits = head(global_emb, tokens, mask, n_way=n_way, k_shot=k_shot)
+        accs.append((logits.argmax(dim=-1) == targets).float().mean().item() * 100.0)
+    accs = np.asarray(accs, dtype=np.float64)
+    ci95 = float(1.96 * accs.std(ddof=1) / np.sqrt(len(accs))) if len(accs) > 1 else 0.0
+    return float(accs.mean()), ci95
 
 
-def collate_fn(data_list):
-  has_images = (
-      hasattr(data_list[0], 'x_img') and data_list[0].x_img is not None
-  )
-
-  if has_images:
-    images = torch.stack([data.x_img for data in data_list])
-    for data in data_list:
-      del data.x_img
-  else:
-    images = None
-
-  batched_graphs = Batch.from_data_list(data_list)
-  return {'image': images, 'graph': batched_graphs}
+def _freeze_bn_and_dropblock(model):
+    for m in model.modules():
+        if isinstance(m, (nn.BatchNorm2d, DropBlock)):
+            m.eval()
 
 
-def calculate_accuracy(logits, targets):
-  pred = logits.argmax(dim=1)
-  return (pred == targets).float().mean().item() * 100.0
+@hydra.main(version_base=None, config_path="configs", config_name="default")
+def main(cfg: DictConfig):
+    if not cfg.checkpoint_path:
+        raise ValueError("Stage-2 train.py requires checkpoint_path=<stage1_ckpt>.")
 
+    seed_everything(cfg.seed)
+    device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
 
-def _build_vision_sgd(model, cfg):
-  """Routes unfrozen vision_encoder Conv2d params into SGD with optional layer-wise LRs."""
-  vision_named = [
-      (n, p)
-      for n, p in model.named_parameters()
-      if p.requires_grad and 'vision_encoder' in n
-  ]
-  if not vision_named:
-    return None, None, {}
+    ckpt_dir = os.path.join(cfg.save_dir, "checkpoints")
+    os.makedirs(ckpt_dir, exist_ok=True)
+    ckpt_path = os.path.join(ckpt_dir, "best_model.pth")
+    OmegaConf.save(cfg, os.path.join(cfg.save_dir, "config.yaml"))
 
-  stage_lrs = getattr(cfg.training, 'vision_stage_lrs', None)
-  base_v_lr = float(cfg.training.vision_lr)
-  if stage_lrs is not None:
-    stage_lrs = [float(x) for x in stage_lrs]
-    buckets = {1: [], 2: [], 3: [], 4: [], 0: []}
-    for n, p in vision_named:
-      if '.layer1.' in n:
-        buckets[1].append(p)
-      elif '.layer2.' in n:
-        buckets[2].append(p)
-      elif '.layer3.' in n:
-        buckets[3].append(p)
-      elif '.layer4.' in n:
-        buckets[4].append(p)
-      else:
-        buckets[0].append(p)
-    v_groups = []
-    for s in (1, 2, 3, 4):
-      if buckets[s]:
-        v_groups.append({'params': buckets[s], 'lr': stage_lrs[s - 1]})
-    if buckets[0]:
-      v_groups.append({'params': buckets[0], 'lr': base_v_lr})
-  else:
-    v_groups = [{'params': [p for _, p in vision_named], 'lr': base_v_lr}]
+    model, s1_ckpt = load_checkpoint(cfg.checkpoint_path, device)
+    model_cfg = OmegaConf.create(s1_ckpt["model_cfg"])
+    modality = model_cfg.modality
 
-  v_opt = optim.SGD(v_groups, momentum=0.9, weight_decay=0.0)
-  v_warmup = int(getattr(cfg.training, 'vision_warmup_epochs', 0))
-  v_sched = optim.lr_scheduler.CosineAnnealingLR(
-      v_opt, T_max=max(1, cfg.training.epochs - v_warmup), eta_min=1e-6
-  )
-  v1_anchor = {n: p.detach().clone() for n, p in vision_named}
-  print(
-      f'--> [Vision Optimizer: SGD] tensors={len(vision_named)} | '
-      f'stage_lrs={stage_lrs if stage_lrs is not None else base_v_lr} | '
-      f'l2_sp={float(getattr(cfg.training, "vision_l2_sp", 0.0))} | '
-      f'warmup_epochs={v_warmup}'
-  )
-  return v_opt, v_sched, v1_anchor
+    head = DistReconHead(
+        attn_scale=cfg.stage.attn_scale,
+        logit_scale=cfg.stage.logit_scale,
+        use_deepemd_weights=cfg.stage.use_deepemd_weights,
+    ).to(device)
 
-
-def run_training(cfg, device):
-  save_dir = cfg.training.save_dir
-  os.makedirs(os.path.join(save_dir, 'checkpoints'), exist_ok=True)
-
-  use_jitter = bool(getattr(cfg.training, 'train_jitter', False))
-  v_train_transform = get_vision_transform(cfg, train_jitter=use_jitter)
-  v_val_transform = get_vision_transform(cfg, train_jitter=False)
-  g_transform = get_graph_transform(cfg)
-
-  train_set = MultimodalFSLDataset(
-      cfg.dataset,
-      modality=cfg.model.modality,
-      split='train',
-      vision_transform=v_train_transform,
-      graph_transform=g_transform,
-  )
-  val_set = MultimodalFSLDataset(
-      cfg.dataset,
-      modality=cfg.model.modality,
-      split='val',
-      vision_transform=v_val_transform,
-      graph_transform=g_transform,
-  )
-
-  n_way, n_shot, n_query = cfg.task.n_way, cfg.task.n_shot, cfg.task.n_query
-
-  train_n_way = cfg.task.train_n_way or n_way
-  train_n_query = cfg.task.train_n_query or n_query
-
-  train_sampler = EpisodicBatchSampler(
-      train_set.labels,
-      train_set.base_names,
-      train_n_way,
-      n_shot,
-      train_n_query,
-      cfg.task.train_episodes,
-  )
-  val_sampler = EpisodicBatchSampler(
-      val_set.labels,
-      val_set.base_names,
-      n_way,
-      n_shot,
-      n_query,
-      cfg.task.val_episodes,
-  )
-
-  # Pre-generate fixed integer index batches for validation (~0.38 MB RAM for 600 episodes)
-  rng_state_np = np.random.get_state()
-  rng_state_py = random.getstate()
-  np.random.seed(cfg.seed + 10000)
-  random.seed(cfg.seed + 10000)
-  fixed_val_episodes = list(val_sampler)
-  np.random.set_state(rng_state_np)
-  random.setstate(rng_state_py)
-  print(
-      f'--> [Validation] Locked {len(fixed_val_episodes)} fixed validation'
-      ' episodes (indices only) across all epochs.'
-  )
-
-  num_workers = int(cfg.training.num_workers)
-  g = torch.Generator()
-  g.manual_seed(cfg.seed)
-
-  train_loader = DataLoader(
-      train_set,
-      batch_sampler=train_sampler,
-      collate_fn=collate_fn,
-      num_workers=num_workers,
-      pin_memory=True,
-      persistent_workers=(num_workers > 0),
-      prefetch_factor=2 if num_workers > 0 else None,
-      worker_init_fn=seed_worker,
-      generator=g,
-  )
-  val_loader = DataLoader(
-      val_set,
-      batch_sampler=fixed_val_episodes,
-      collate_fn=collate_fn,
-      num_workers=num_workers,
-      pin_memory=True,
-      persistent_workers=(num_workers > 0),
-      prefetch_factor=2 if num_workers > 0 else None,
-      worker_init_fn=seed_worker,
-      generator=g,
-  )
-
-  model = MultimodalFewShotNetwork(cfg).to(device)
-
-  # --- Warm-Start Checkpoint Loading ---
-  ckpt_path = cfg.checkpoint_path
-  has_loaded_checkpoint = False
-
-  if ckpt_path:
-    print(f'--> [Warm-Start] Loading pre-trained weights from: {ckpt_path}')
-    checkpoint = torch.load(ckpt_path, map_location=device, weights_only=False)
-    state_dict = checkpoint.get('model_state_dict', checkpoint)
-
-    state_dict = {
-        k: v for k, v in state_dict.items() if not k.startswith('classifier')
-    }
-
-    model_dict = model.state_dict()
-    matched_dict = {}
-    for k, v in state_dict.items():
-      if k in model_dict and v.shape == model_dict[k].shape:
-        matched_dict[k] = v
-      elif (
-          f'graph_encoder.{k}' in model_dict
-          and v.shape == model_dict[f'graph_encoder.{k}'].shape
-      ):
-        matched_dict[f'graph_encoder.{k}'] = v
-      elif (
-          k.replace('graph_encoder.', '') in model_dict
-          and v.shape == model_dict[k.replace('graph_encoder.', '')].shape
-      ):
-        matched_dict[k.replace('graph_encoder.', '')] = v
-
-    model_dict.update(matched_dict)
-    model.load_state_dict(model_dict, strict=False)
-    has_loaded_checkpoint = len(matched_dict) > 0
-    print(
-        f'--> [Warm-Start] Successfully loaded {len(matched_dict)} /'
-        f' {len(model_dict)} tensors.'
-    )
-
-  # --- Optimizer Routing (GNN = AdamW, Unfrozen Vision = SGD + L2-SP) ---
-  wd = float(cfg.training.weight_decay)
-  vision_optimizer, vision_scheduler, v1_anchor = _build_vision_sgd(model, cfg)
-  vision_l2_sp = float(getattr(cfg.training, 'vision_l2_sp', 0.0))
-  vision_warmup = int(getattr(cfg.training, 'vision_warmup_epochs', 0))
-  vision_named_params = [
-      (n, p)
-      for n, p in model.named_parameters()
-      if p.requires_grad and 'vision_encoder' in n
-  ]
-
-  if has_loaded_checkpoint and cfg.model.fsl_method == 'gmn':
-    backbone_params = []
-    matching_params = []
-
-    for name, param in model.named_parameters():
-      if not param.requires_grad or 'vision_encoder' in name:
-        continue
-      if 'app_' in name or 'pair_match_' in name:
-        matching_params.append(param)
-      else:
-        backbone_params.append(param)
-
-    b_lr = float(cfg.training.backbone_lr)
-    m_lr = float(cfg.training.matching_lr)
-    param_groups = [
-        {'params': backbone_params, 'lr': b_lr, 'weight_decay': wd},
-    ]
-    if len(matching_params) > 0:
-      param_groups.append(
-          {'params': matching_params, 'lr': m_lr, 'weight_decay': wd}
-      )
-    optimizer = optim.AdamW(param_groups)
-    print(
-        '--> [Optimizer: Disentangled GMN AdamW] '
-        f'backbone_lr={b_lr}, matching_head_lr={m_lr} '
-        f'(matching_tensors={len(matching_params)}), '
-        f'weight_decay={wd} | Scheduler: CosineAnnealingLR'
-    )
-  else:
-    trainable_params = [
-        p
-        for n, p in model.named_parameters()
-        if p.requires_grad and 'vision_encoder' not in n
-    ]
-    optimizer = (
-        optim.AdamW(trainable_params, lr=cfg.training.lr, weight_decay=wd)
-        if trainable_params
+    g_tf = get_graph_transform(cfg) if modality in ("graph", "multimodal") else None
+    v_tf_train = (
+        get_vision_transform(
+            cfg,
+            train_jitter=cfg.stage.train_jitter,
+            random_erasing=cfg.stage.random_erasing,
+        )
+        if modality in ("vision", "multimodal")
         else None
     )
-    print(
-        f'--> [Optimizer: AdamW] lr={cfg.training.lr}, '
-        f'weight_decay={wd} | Scheduler: CosineAnnealingLR'
+    v_tf_eval = (
+        get_vision_transform(cfg, train_jitter=False, random_erasing=False)
+        if modality in ("vision", "multimodal")
+        else None
     )
 
-  scheduler = (
-      optim.lr_scheduler.CosineAnnealingLR(
-          optimizer, T_max=cfg.training.epochs, eta_min=1e-6
-      )
-      if optimizer is not None
-      else None
-  )
-
-  train_targets = (
-      torch.arange(train_n_way)
-      .repeat_interleave(train_n_query)
-      .long()
-      .to(device, non_blocking=True)
-  )
-  targets = (
-      torch.arange(n_way)
-      .repeat_interleave(n_query)
-      .long()
-      .to(device, non_blocking=True)
-  )
-  best_val_acc = 0.0
-  co_train_alpha = float(cfg.training.co_train_alpha)
-
-  criterion = nn.CrossEntropyLoss().to(device)
-
-  print(
-      f'--- Starting Training: {cfg.model.modality} modality | Seed: {cfg.seed}'
-      f' | Co-Train Alpha: {co_train_alpha} | Jitter: {use_jitter}'
-      f' | Workers: {num_workers} ---'
-  )
-
-  for epoch in range(1, cfg.training.epochs + 1):
-    model.train()
-    train_accs, train_losses = [], []
-    step_vision = vision_optimizer is not None and epoch > vision_warmup
-
-    for batch in train_loader:
-      if optimizer is not None:
-        optimizer.zero_grad(set_to_none=True)
-      if vision_optimizer is not None:
-        vision_optimizer.zero_grad(set_to_none=True)
-
-      img_batch = (
-          batch['image'].to(device, non_blocking=True)
-          if batch['image'] is not None
-          else None
-      )
-      graph_batch = (
-          batch['graph'].to(device, non_blocking=True)
-          if batch['graph'] is not None
-          else None
-      )
-
-      logits = model(img_batch, graph_batch, train_n_way, n_shot)
-      loss = criterion(logits, train_targets)
-
-      # Dual-Loss Co-Training: Direct auxiliary supervision on the GNN branch
-      gnn_logits = model.last_gnn_logits
-      if co_train_alpha > 0.0 and gnn_logits is not None:
-        gnn_loss = criterion(gnn_logits, train_targets)
-        loss = loss + co_train_alpha * gnn_loss
-
-      # L2-SP Weight Tether for unfrozen ResNet-12 Conv2d layers
-      if step_vision and vision_l2_sp > 0.0:
-        l2_sp_loss = sum(
-            (p - v1_anchor[n]).pow(2).sum() for n, p in vision_named_params
-        )
-        loss = loss + 0.5 * vision_l2_sp * l2_sp_loss
-
-      loss.backward()
-
-      torch.nn.utils.clip_grad_norm_(model.parameters(), max_norm=1.0)
-      if optimizer is not None:
-        optimizer.step()
-      if step_vision:
-        vision_optimizer.step()
-
-      train_losses.append(loss.item())
-      train_accs.append(calculate_accuracy(logits, train_targets))
-
-    model.eval()
-    val_accs, gnn_val_accs = [], []
-    with torch.no_grad():
-      for batch in val_loader:
-        img_batch = (
-            batch['image'].to(device, non_blocking=True)
-            if batch['image'] is not None
-            else None
-        )
-        graph_batch = (
-            batch['graph'].to(device, non_blocking=True)
-            if batch['graph'] is not None
-            else None
-        )
-
-        logits = model(img_batch, graph_batch, n_way, n_shot)
-        val_accs.append(calculate_accuracy(logits, targets))
-        if model.last_gnn_logits is not None:
-          gnn_val_accs.append(
-              calculate_accuracy(model.last_gnn_logits, targets)
-          )
-
-    mean_val_acc = float(np.mean(val_accs))
-    current_lr = (
-        optimizer.param_groups[0]['lr']
-        if optimizer is not None
-        else vision_optimizer.param_groups[-1]['lr']
+    train_set = MultimodalFSLDataset(
+        cfg.dataset, modality=modality, split="train",
+        vision_transform=v_tf_train, graph_transform=g_tf,
     )
-    v_lr_str = (
-        f' | V-LR: {vision_optimizer.param_groups[-1]["lr"]:.6f}'
-        if step_vision
-        else (' | V-LR: WARMUP' if vision_optimizer is not None else '')
+    val_set = MultimodalFSLDataset(
+        cfg.dataset, modality=modality, split="val",
+        vision_transform=v_tf_eval, graph_transform=g_tf,
     )
-    gnn_val_str = (
-        f' | GNN Val: {np.mean(gnn_val_accs):.2f}%' if gnn_val_accs else ''
-    )
-    print(
-        f'Epoch {epoch:03d} | Train Loss: {np.mean(train_losses):.4f} | Train'
-        f' Acc: {np.mean(train_accs):.2f}%{gnn_val_str} | Val Acc:'
-        f' {mean_val_acc:.2f}% | LR: {current_lr:.6f}{v_lr_str}',
-        flush=True,
+    test_set = MultimodalFSLDataset(
+        cfg.dataset, modality=modality, split="test",
+        vision_transform=v_tf_eval, graph_transform=g_tf,
     )
 
-    if mean_val_acc > best_val_acc:
-      best_val_acc = mean_val_acc
-      torch.save(
-          {
-              'epoch': epoch,
-              'model_state_dict': model.state_dict(),
-              'best_val_acc': best_val_acc,
-              'cfg': cfg,
-          },
-          os.path.join(save_dir, 'checkpoints', 'best_model.pth'),
-      )
-      print(f' -> New Best Model Saved! ({best_val_acc:.2f}%)', flush=True)
+    train_sampler = EpisodicBatchSampler(
+        train_set.labels,
+        train_set.base_names,
+        cfg.task.train_n_way,
+        cfg.task.n_shot,
+        cfg.task.train_n_query,
+        cfg.task.train_episodes,
+    )
+    train_loader = DataLoader(
+        train_set,
+        batch_sampler=train_sampler,
+        collate_fn=collate_multimodal,
+        num_workers=cfg.num_workers,
+        pin_memory=True,
+        persistent_workers=(cfg.num_workers > 0),
+        worker_init_fn=seed_worker,
+    )
+    val_loader = build_locked_episodic_loader(
+        val_set,
+        n_way=cfg.task.n_way,
+        k_shot=cfg.task.n_shot,
+        q_query=cfg.task.n_query,
+        n_episodes=cfg.task.val_episodes,
+        seed=cfg.seed + 10000,
+        num_workers=cfg.num_workers,
+    )
 
-    if scheduler is not None:
-      scheduler.step()
-    if step_vision:
-      vision_scheduler.step()
+    anchor_params = {
+        n: p.detach().clone() for n, p in model.named_parameters() if p.requires_grad
+    }
+    main_opt, main_sched, aux_opt, aux_sched = build_optimizers(cfg.stage, model, head)
+    if hasattr(model, "gnn") and cfg.stage.gnn_lr > 0.0:
+        for p in model.gnn.parameters():
+            p.requires_grad = True
+        model.gnn_unfrozen = True
+    criterion = nn.CrossEntropyLoss()
+    train_targets = torch.arange(cfg.task.train_n_way, device=device).repeat_interleave(
+        cfg.task.train_n_query
+    )
+
+    best_val_acc, val_ci = evaluate_dist_recon(
+        model, head, val_loader, cfg.task.n_way, cfg.task.n_shot, cfg.task.n_query, device
+    )
+    print(f"Epoch 000 (Zero-Shot DistRecon) | Locked Val: {best_val_acc:.2f}% ± {val_ci:.2f}%")
+    torch.save(
+        {
+            "epoch": 0,
+            "model_state_dict": model.state_dict(),
+            "model_cfg": s1_ckpt["model_cfg"],
+            "best_val_acc": best_val_acc,
+        },
+        ckpt_path,
+    )
+
+    for epoch in range(1, cfg.stage.epochs + 1):
+        model.train()
+        _freeze_bn_and_dropblock(model)
+        head.train()
+        losses, accs = [], []
+
+        for imgs, graphs, _ in tqdm(
+            train_loader, desc=f"Ep {epoch:03d}/{cfg.stage.epochs:03d}", leave=False
+        ):
+            if imgs is not None:
+                imgs = imgs.to(device, non_blocking=True)
+            if graphs is not None:
+                graphs = graphs.to(device, non_blocking=True)
+
+            main_opt.zero_grad(set_to_none=True)
+            if aux_opt is not None and model.gnn_unfrozen:
+                aux_opt.zero_grad(set_to_none=True)
+
+            global_emb, tokens, mask = model.forward_features(
+                imgs=imgs, graphs=graphs, return_local=True
+            )
+            logits = head(
+                global_emb, tokens, mask, n_way=cfg.task.train_n_way, k_shot=cfg.task.n_shot
+            )
+            loss = criterion(logits, train_targets)
+            if cfg.stage.l2_sp_weight > 0.0:
+                loss = loss + cfg.stage.l2_sp_weight * l2_sp_loss(model, anchor_params)
+
+            loss.backward()
+            if cfg.stage.grad_clip > 0.0:
+                torch.nn.utils.clip_grad_norm_(model.parameters(), cfg.stage.grad_clip)
+            main_opt.step()
+            if aux_opt is not None and model.gnn_unfrozen:
+                aux_opt.step()
+
+            losses.append(loss.item())
+            accs.append((logits.argmax(dim=-1) == train_targets).float().mean().item() * 100.0)
+
+        main_sched.step()
+        if aux_sched is not None and model.gnn_unfrozen:
+            aux_sched.step()
+
+        if (epoch % cfg.stage.val_every == 0) or (epoch == cfg.stage.epochs):
+            val_acc, val_ci = evaluate_dist_recon(
+                model, head, val_loader, cfg.task.n_way, cfg.task.n_shot, cfg.task.n_query, device
+            )
+            print(
+                f"Epoch {epoch:03d}/{cfg.stage.epochs:03d} | Loss: {np.mean(losses):.4f} | "
+                f"Train: {np.mean(accs):.2f}% | Locked Val: {val_acc:.2f}% ± {val_ci:.2f}%",
+                flush=True,
+            )
+            if val_acc > best_val_acc:
+                best_val_acc = val_acc
+                torch.save(
+                    {
+                        "epoch": epoch,
+                        "model_state_dict": model.state_dict(),
+                        "model_cfg": s1_ckpt["model_cfg"],
+                        "best_val_acc": best_val_acc,
+                    },
+                    ckpt_path,
+                )
+                print(f"  -> [SAVED NEW BEST] Locked Val: {best_val_acc:.2f}%", flush=True)
+
+    # Final Locked 10k Test Evaluation
+    best_model, best_ckpt = load_checkpoint(ckpt_path, device)
+    test_loader = build_locked_episodic_loader(
+        test_set,
+        n_way=cfg.task.n_way,
+        k_shot=cfg.task.n_shot,
+        q_query=cfg.task.n_query,
+        n_episodes=cfg.task.test_episodes,
+        seed=cfg.seed,
+        num_workers=cfg.num_workers,
+    )
+    test_acc, test_ci = evaluate_dist_recon(
+        best_model, head, test_loader, cfg.task.n_way, cfg.task.n_shot, cfg.task.n_query, device
+    )
+    print(f"FINAL 10k TEST DistRecon ({modality}, Ep {best_ckpt['epoch']}): {test_acc:.2f}% ± {test_ci:.2f}%")
+
+
+if __name__ == "__main__":
+    main()

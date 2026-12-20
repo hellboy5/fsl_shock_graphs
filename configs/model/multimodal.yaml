@@ -1,0 +1,10 @@
+defaults:
+  - graph@gnn
+  - vision
+  - _self_
+
+modality: "multimodal"
+g1_ckpt: ""
+gnn_drop_p: 0.65
+min_sigma_cells: 1.0
+unfreeze_gnn_epoch: 0

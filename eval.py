@@ -1,109 +1,84 @@
 # eval.py
-from data.dataset import MultimodalFSLDataset
-from data.samplers import EpisodicBatchSampler
-from data.transforms import get_graph_transform, get_vision_transform
-from models.multimodal_network import MultimodalFewShotNetwork
-import numpy as np
+import hydra
 import torch
-from torch.utils.data import DataLoader
-from train import calculate_accuracy, collate_fn, seed_worker
+from omegaconf import DictConfig, OmegaConf
+
+from data.dataset import MultimodalFSLDataset
+from data.transforms import get_graph_transform, get_vision_transform
+from models import DistReconHead, load_checkpoint
+from train import evaluate_dist_recon
+from utils import build_locked_episodic_loader, evaluate_1nn, seed_everything
 
 
-def compute_confidence_interval(data):
-  a = 1.0 * np.array(data)
-  m = np.mean(a)
-  pm = 1.96 * (np.std(a) / np.sqrt(len(a)))
-  return m, pm
+@hydra.main(version_base=None, config_path="configs", config_name="default")
+def main(cfg: DictConfig):
+    if not cfg.checkpoint_path:
+        raise ValueError("eval.py requires checkpoint_path=<path_to_best_model.pth>.")
 
+    seed_everything(cfg.seed)
+    device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
 
-def run_evaluation(cfg, device):
-  if not cfg.checkpoint_path:
-    raise ValueError(
-        'No checkpoint_path specified! Pass checkpoint_path=... on the command line.'
+    model, ckpt = load_checkpoint(cfg.checkpoint_path, device)
+    model_cfg = OmegaConf.create(ckpt["model_cfg"])
+    modality = model_cfg.modality
+
+    print(
+        f"Loaded {cfg.checkpoint_path} | Modality: {modality} | "
+        f"Epoch: {ckpt['epoch']} | Val: {ckpt['best_val_acc']:.2f}%"
+    )
+    print(
+        f"Evaluating {cfg.task.n_way}-Way {cfg.task.n_shot}-Shot "
+        f"({cfg.task.test_episodes} locked episodes) | Method: {cfg.eval_method}"
     )
 
-  eval_n_way = cfg.task.n_way
-  eval_n_shot = cfg.task.n_shot
-  eval_n_query = cfg.task.n_query
-  eval_episodes = int(cfg.task.test_episodes)
-  num_workers = int(cfg.training.num_workers)
+    g_tf = get_graph_transform(cfg) if modality in ("graph", "multimodal") else None
+    v_tf = (
+        get_vision_transform(cfg, train_jitter=False, random_erasing=False)
+        if modality in ("vision", "multimodal")
+        else None
+    )
 
-  # 1. Load Checkpoint
-  checkpoint = torch.load(
-      cfg.checkpoint_path, map_location=device, weights_only=False
-  )
-  train_cfg = checkpoint['cfg']
-  if 'eval_fsl_method' in cfg.model and cfg.model.eval_fsl_method:
-    train_cfg.model.fsl_method = cfg.model.eval_fsl_method
+    test_set = MultimodalFSLDataset(
+        cfg.dataset, modality=modality, split="test",
+        vision_transform=v_tf, graph_transform=g_tf,
+    )
+    test_loader = build_locked_episodic_loader(
+        test_set,
+        n_way=cfg.task.n_way,
+        k_shot=cfg.task.n_shot,
+        q_query=cfg.task.n_query,
+        n_episodes=cfg.task.test_episodes,
+        seed=cfg.seed,
+        num_workers=cfg.num_workers,
+    )
 
-  print(
-      f"Loaded checkpoint from Epoch {checkpoint['epoch']} (Original Val Acc:"
-      f" {checkpoint['best_val_acc']:.2f}%)"
-  )
-  print(
-      f'Evaluating on {eval_n_way}-Way {eval_n_shot}-Shot ({eval_episodes} episodes)'
-  )
-
-  # 2. Setup Test Data
-  test_set = MultimodalFSLDataset(
-      cfg.dataset,
-      modality=train_cfg.model.modality,
-      split='test',
-      vision_transform=get_vision_transform(train_cfg),
-      graph_transform=get_graph_transform(train_cfg),
-  )
-
-  test_sampler = EpisodicBatchSampler(
-      test_set.labels,
-      test_set.base_names,
-      eval_n_way,
-      eval_n_shot,
-      eval_n_query,
-      eval_episodes,
-  )
-
-  g = torch.Generator()
-  g.manual_seed(cfg.seed)
-
-  test_loader = DataLoader(
-      test_set,
-      batch_sampler=test_sampler,
-      collate_fn=collate_fn,
-      num_workers=num_workers,
-      pin_memory=True,
-      worker_init_fn=seed_worker,
-      generator=g,
-  )
-
-  # 3. Setup Model (strict=False ignores legacy EMA buffers from Wave-1 checkpoints)
-  model = MultimodalFewShotNetwork(train_cfg).to(device)
-  model.load_state_dict(checkpoint['model_state_dict'], strict=False)
-  model.eval()
-
-  targets = (
-      torch.arange(eval_n_way)
-      .repeat_interleave(eval_n_query)
-      .long()
-      .to(device, non_blocking=True)
-  )
-  test_accs = []
-
-  # 4. Evaluation Loop
-  with torch.no_grad():
-    for batch in test_loader:
-      img_batch = (
-          batch['image'].to(device, non_blocking=True)
-          if batch['image'] is not None
-          else None
-      )
-      graph_batch = batch['graph'].to(device, non_blocking=True)
-
-      logits = model(img_batch, graph_batch, eval_n_way, eval_n_shot)
-      test_accs.append(calculate_accuracy(logits, targets))
-
-  mean, ci = compute_confidence_interval(test_accs)
-  print(f'\nFinal Test Results: {mean:.2f}% ± {ci:.2f}%\n')
+    if cfg.eval_method == "1nn":
+        acc, ci = evaluate_1nn(
+            model, test_loader, cfg.task.n_way, cfg.task.n_shot, cfg.task.n_query, device
+        )
+        print(f"\nFINAL TEST (1-NN): {acc:.2f}% ± {ci:.2f}%")
+        if model.supports_null_graph:
+            null_acc, null_ci = evaluate_1nn(
+                model, test_loader, cfg.task.n_way, cfg.task.n_shot, cfg.task.n_query,
+                device, shuffle_graphs=True,
+            )
+            print(
+                f"NULL-GRAPH TEST (1-NN): {null_acc:.2f}% ± {null_ci:.2f}% "
+                f"(Delta: {null_acc - acc:+.2f}%)"
+            )
+    elif cfg.eval_method == "dist_recon":
+        head = DistReconHead(
+            attn_scale=cfg.stage.attn_scale,
+            logit_scale=cfg.stage.logit_scale,
+            use_deepemd_weights=cfg.stage.use_deepemd_weights,
+        ).to(device)
+        acc, ci = evaluate_dist_recon(
+            model, head, test_loader, cfg.task.n_way, cfg.task.n_shot, cfg.task.n_query, device
+        )
+        print(f"\nFINAL TEST (DistRecon): {acc:.2f}% ± {ci:.2f}%")
+    else:
+        raise ValueError(f"Unsupported eval_method: '{cfg.eval_method}'")
 
 
-if __name__ == '__main__':
-  pass
+if __name__ == "__main__":
+    main()

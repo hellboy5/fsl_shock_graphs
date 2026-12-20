@@ -1,0 +1,7 @@
+modality: "graph"
+node_in_dim: 11
+edge_in_dim: 14
+hidden_dim: 128
+num_layers: 4
+edge_prop_mode: "nb_co_update"
+dropout: 0.1

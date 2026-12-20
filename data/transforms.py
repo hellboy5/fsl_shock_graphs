@@ -136,28 +136,18 @@ def get_vision_transform(cfg, train_jitter: bool = False, random_erasing: bool =
         )
     return transforms.Compose(t_list)
 
-
 def get_graph_transform(cfg):
     """
     Instantiates the shock graph transform, selecting coarse or uncoarse stats
     and respecting `use_graph_local_norm`.
     """
-    if hasattr(cfg.dataset, "graph") and cfg.dataset.graph is not None:
-        g_cfg = cfg.dataset.graph
-        use_coarse = getattr(g_cfg, "use_coarse", False)
-        use_graph_local_norm = getattr(g_cfg, "use_graph_local_norm", False)
-
-        if hasattr(g_cfg, "coarse") and hasattr(g_cfg, "uncoarse"):
-            stats = g_cfg.coarse if use_coarse else g_cfg.uncoarse
-        else:
-            stats = g_cfg
-
-        return NormalizeShockGraph(
-            image_size=getattr(g_cfg, "image_size", cfg.dataset.vision.image_size),
-            node_mean=stats.node_mean,
-            node_std=stats.node_std,
-            edge_mean=stats.edge_mean,
-            edge_std=stats.edge_std,
-            use_graph_local_norm=use_graph_local_norm,
-        )
-    return None
+    g_cfg = cfg.dataset.graph
+    stats = g_cfg.coarse if g_cfg.use_coarse else g_cfg.uncoarse
+    return NormalizeShockGraph(
+        image_size=g_cfg.image_size,
+        node_mean=stats.node_mean,
+        node_std=stats.node_std,
+        edge_mean=stats.edge_mean,
+        edge_std=stats.edge_std,
+        use_graph_local_norm=g_cfg.use_graph_local_norm,
+    )

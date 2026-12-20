@@ -1,0 +1,2 @@
+modality: "vision"
+dropblock_keep_prob: 0.9

@@ -1,0 +1,14 @@
+defaults:
+  - pretrain_base
+  - _self_
+
+epochs: 100
+optimizer: "sgd"
+lr: 0.1
+momentum: 0.9
+weight_decay: 0.0005
+warmup_epochs: 5
+cls_scale: 16.0
+val_every: 2
+train_jitter: true
+random_erasing: true

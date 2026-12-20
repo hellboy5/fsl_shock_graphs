@@ -1,0 +1,7 @@
+defaults:
+  - pretrain_mm
+  - _self_
+
+gnn_lr: 0.00002
+distill:
+  alpha: 0.3

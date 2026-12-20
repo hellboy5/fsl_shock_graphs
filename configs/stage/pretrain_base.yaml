@@ -1,0 +1,14 @@
+batch_size: 128
+momentum: 0.0
+warmup_epochs: 0
+gnn_lr: 0.0
+grad_clip: 0.0
+val_every: 10
+train_jitter: false
+random_erasing: false
+
+distill:
+  teacher_ckpt: null
+  alpha: 0.0
+  temp: 4.0
+  beta: 8.0
