@@ -102,10 +102,6 @@ def main(cfg: DictConfig):
         cfg.dataset, modality=modality, split="val",
         vision_transform=v_tf_eval, graph_transform=g_tf,
     )
-    test_set = MultimodalFSLDataset(
-        cfg.dataset, modality=modality, split="test",
-        vision_transform=v_tf_eval, graph_transform=g_tf,
-    )
 
     train_sampler = EpisodicBatchSampler(
         train_set.labels,
@@ -225,22 +221,7 @@ def main(cfg: DictConfig):
                 )
                 print(f"  -> [SAVED NEW BEST] Locked Val: {best_val_acc:.2f}%", flush=True)
 
-    # Final Locked 10k Test Evaluation
-    best_model, best_ckpt = load_checkpoint(ckpt_path, device)
-    test_loader = build_locked_episodic_loader(
-        test_set,
-        n_way=cfg.task.n_way,
-        k_shot=cfg.task.n_shot,
-        q_query=cfg.task.n_query,
-        n_episodes=cfg.task.test_episodes,
-        seed=cfg.seed,
-        num_workers=cfg.num_workers,
-    )
-    test_acc, test_ci = evaluate_dist_recon(
-        best_model, head, test_loader, cfg.task.n_way, cfg.task.n_shot, cfg.task.n_query, device
-    )
-    print(f"FINAL 10k TEST DistRecon ({modality}, Ep {best_ckpt['epoch']}): {test_acc:.2f}% ± {test_ci:.2f}%")
-
+    print(f"\n>>> Stage-2 complete. Best Locked Val: {best_val_acc:.2f}% | Checkpoint: {ckpt_path}")
 
 if __name__ == "__main__":
     main()

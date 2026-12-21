@@ -11,6 +11,7 @@ num_workers: 4
 save_dir: "experiments/default"
 checkpoint_path: null
 eval_method: "1nn"  # "1nn" | "dist_recon"
+eval_null_graph: false
 
 task:
   n_way: 5

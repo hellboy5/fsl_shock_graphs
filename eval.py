@@ -57,7 +57,7 @@ def main(cfg: DictConfig):
             model, test_loader, cfg.task.n_way, cfg.task.n_shot, cfg.task.n_query, device
         )
         print(f"\nFINAL TEST (1-NN): {acc:.2f}% ± {ci:.2f}%")
-        if model.supports_null_graph:
+        if cfg.eval_null_graph and model.supports_null_graph:
             null_acc, null_ci = evaluate_1nn(
                 model, test_loader, cfg.task.n_way, cfg.task.n_shot, cfg.task.n_query,
                 device, shuffle_graphs=True,
