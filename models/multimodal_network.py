@@ -20,7 +20,7 @@ class MedialGridFusion(nn.Module):
         gnn_dim: int,
         cnn_channels: int,
         min_sigma_cells: float = 1.0,
-        alpha_init: float = 2.0
+        alpha_init: float = 0.1
     ):
         super().__init__()
         self.min_sigma_cells = float(min_sigma_cells)

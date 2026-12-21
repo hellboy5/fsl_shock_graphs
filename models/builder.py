@@ -80,7 +80,7 @@ def build_optimizers(stage_cfg, model, head):
         aux_opt = torch.optim.AdamW(
             model.gnn.parameters(),
             lr=stage_cfg.gnn_lr,
-            weight_decay=stage_cfg.weight_decay,
+            weight_decay=stage_cfg.gnn_weight_decay,
         )
         aux_sched = torch.optim.lr_scheduler.CosineAnnealingLR(aux_opt, T_max=epochs)
 
