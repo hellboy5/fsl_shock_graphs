@@ -5,6 +5,17 @@ from torch_geometric.data import Dataset, Data
 from PIL import Image
 
 
+_GRAPH_SUFFIXES = ("_se_tcg_coarse", "_se_tcg", "_coarse")
+
+
+def _strip_graph_suffix(pt_filename: str) -> str:
+    stem = pt_filename[:-3] if pt_filename.endswith(".pt") else pt_filename
+    for suffix in _GRAPH_SUFFIXES:
+        if stem.endswith(suffix):
+            return stem[: -len(suffix)]
+    return stem
+
+
 class MultimodalFSLDataset(Dataset):
     """
     High-Speed Multimodal Few-Shot Learning Dataset.
@@ -13,7 +24,7 @@ class MultimodalFSLDataset(Dataset):
       - In-memory set resolution: Eliminates slow network stat/exists calls on HPC storage.
       - Modality-aware bypass: Skips image discovery when modality == 'graph',
         and skips .pt graph loading when modality == 'vision'.
-      - Suffix-agnostic pairing: Robust to graph naming conventions and image extensions.
+      - Exact suffix stripping: Safe for datasets with underscores in filenames (CUB, Cars).
     """
     def __init__(
         self,
@@ -38,39 +49,18 @@ class MultimodalFSLDataset(Dataset):
         self.base_names = [s["base_name"] for s in self.samples]
 
     def _resolve_image_name(self, pt_filename, class_files_set):
-        """In-memory resolution: checks RAM set rather than issuing network stat calls."""
-        if "_aug_" in pt_filename:
-            prefix, rest = pt_filename.split("_aug_", 1)
-            aug_idx = rest.split("_")[0]
-            base_img = f"{prefix}_aug_{aug_idx}"
-            for ext in (".png", ".jpg", ".jpeg"):
-                if (base_img + ext) in class_files_set:
-                    return base_img + ext
-
-        stem = pt_filename[:-10] if pt_filename.endswith("_coarse.pt") else pt_filename[:-3]
-
-        for ext in (".png", ".jpg", ".jpeg"):
-            if (stem + ext) in class_files_set:
-                return stem + ext
-
-        parts = stem.split("_")
-        for i in range(len(parts) - 1, 0, -1):
-            candidate_stem = "_".join(parts[:i])
-            for ext in (".png", ".jpg", ".jpeg"):
-                if (candidate_stem + ext) in class_files_set:
-                    return candidate_stem + ext
-
+        """Exact stem resolution against in-memory directory file set."""
+        stem = _strip_graph_suffix(pt_filename)
+        for ext in (".png", ".jpg", ".jpeg", ".PNG", ".JPG", ".JPEG"):
+            candidate = stem + ext
+            if candidate in class_files_set:
+                return candidate
         return None
 
     def _load_and_group_files(self):
         samples = []
 
-        use_coarse = False
-        if hasattr(self.cfg, "graph") and hasattr(self.cfg.graph, "use_coarse"):
-            use_coarse = bool(self.cfg.graph.use_coarse)
-        elif hasattr(self.cfg, "use_coarse"):
-            use_coarse = bool(self.cfg.use_coarse)
-
+        use_coarse = bool(self.cfg.graph.use_coarse)
         mode_str = "COARSE" if use_coarse else "UNCOARSE"
 
         with os.scandir(self.split_dir) as dir_entries:
@@ -99,10 +89,8 @@ class MultimodalFSLDataset(Dataset):
                     else:
                         raise FileNotFoundError(f"Could not find matching image for {pt_path}")
 
-                if "_aug_" in fname:
-                    base_name = fname.split("_aug_")[0]
-                else:
-                    base_name = fname.split("_")[0].split(".")[0]
+                stem = _strip_graph_suffix(fname)
+                base_name = stem.split("_aug_")[0] if "_aug_" in stem else stem
 
                 samples.append({
                     "class_idx": class_idx,

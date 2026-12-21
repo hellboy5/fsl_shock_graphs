@@ -55,12 +55,46 @@ def build_locked_episodic_loader(
     )
 
 
-def _cyclic_shift_graphs(graphs: Batch) -> Batch:
-    """Deranges graphs within a batch (shift by 1) for Null-Graph causal eval."""
+def _derange_graphs_cross_class(
+    graphs: Batch,
+    n_way: int,
+    k_shot: int,
+    q_query: int,
+    rng: np.random.RandomState,
+) -> Batch:
+    """
+    Cross-class graph derangement for Null-Graph causal evaluation.
+    Support draws from other-class support graphs (no duplicates); queries draw
+    independently from other-class query graphs (0% same-class or support-query leakage).
+    """
     data_list = graphs.to_data_list()
-    if len(data_list) > 1:
-        data_list = data_list[1:] + data_list[:1]
-    return Batch.from_data_list(data_list)
+    expected = n_way * (k_shot + q_query)
+    if len(data_list) != expected or n_way < 2:
+        raise ValueError(
+            f"Expected {expected} graphs (n_way={n_way}, k_shot={k_shot}, q_query={q_query}), "
+            f"got {len(data_list)}."
+        )
+
+    n_s = n_way * k_shot
+    qry_cls = [c for c in range(n_way) for _ in range(q_query)]
+
+    while True:
+        perm = rng.permutation(n_way)
+        if not (perm == np.arange(n_way)).any():
+            break
+    sup_src = [
+        int(perm[c]) * k_shot + int(j)
+        for c in range(n_way)
+        for j in rng.permutation(k_shot)
+    ]
+
+    other_qry_pool = {
+        c: [n_s + i for i, k in enumerate(qry_cls) if k != c]
+        for c in range(n_way)
+    }
+    qry_src = [int(rng.choice(other_qry_pool[c])) for c in qry_cls]
+
+    return Batch.from_data_list([data_list[i] for i in sup_src + qry_src])
 
 
 @torch.no_grad()
@@ -83,6 +117,7 @@ def evaluate_1nn(
     model.eval()
     accs = []
     n_support = n_way * k_shot
+    rng = np.random.RandomState(0)
     query_targets = (
         torch.arange(n_way, device=device)
         .unsqueeze(1)
@@ -95,7 +130,7 @@ def evaluate_1nn(
             imgs = imgs.to(device, non_blocking=True)
         if graphs is not None:
             if shuffle_graphs:
-                graphs = _cyclic_shift_graphs(graphs)
+                graphs = _derange_graphs_cross_class(graphs, n_way, k_shot, q_query, rng)
             graphs = graphs.to(device, non_blocking=True)
 
         feats = model.forward_features(imgs=imgs, graphs=graphs)

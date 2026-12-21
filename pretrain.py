@@ -33,8 +33,13 @@ def main(cfg: DictConfig):
     device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
 
     ckpt_dir = os.path.join(cfg.save_dir, "checkpoints")
-    os.makedirs(ckpt_dir, exist_ok=True)
     ckpt_path = os.path.join(ckpt_dir, "best_model.pth")
+    if os.path.exists(ckpt_path) and not OmegaConf.select(cfg, "overwrite", default=False):
+        raise FileExistsError(
+            f"Checkpoint already exists at {ckpt_path}. "
+            "Pass +overwrite=true or set a new save_dir to avoid clobbering."
+        )
+    os.makedirs(ckpt_dir, exist_ok=True)
     OmegaConf.save(cfg, os.path.join(cfg.save_dir, "config.yaml"))
 
     modality = cfg.model.modality
@@ -120,6 +125,11 @@ def main(cfg: DictConfig):
     main_opt, main_sched, aux_opt, aux_sched = build_optimizers(
         cfg.stage, model, classifier
     )
+    if getattr(model, "unfreeze_gnn_epoch", 0) > 0 and aux_opt is None:
+        raise ValueError(
+            f"unfreeze_gnn_epoch={model.unfreeze_gnn_epoch} requires stage.gnn_lr > 0 "
+            "so aux_opt is constructed."
+        )
     criterion = nn.CrossEntropyLoss()
     best_val_acc = 0.0
 
@@ -132,6 +142,12 @@ def main(cfg: DictConfig):
 
     for epoch in range(1, cfg.stage.epochs + 1):
         model.on_epoch_start(epoch)
+        if hasattr(model, "gnn") and aux_opt is not None:
+            expected_grad = bool(model.gnn_unfrozen)
+            if any(p.requires_grad != expected_grad for p in model.gnn.parameters()):
+                raise RuntimeError(
+                    f"Epoch {epoch}: GNN requires_grad state does not match gnn_unfrozen={expected_grad}."
+                )
         model.train()
         classifier.train()
         losses, accs = [], []
@@ -205,6 +221,9 @@ def main(cfg: DictConfig):
                         "model_state_dict": model.state_dict(),
                         "classifier_state_dict": classifier.state_dict(),
                         "model_cfg": OmegaConf.to_container(cfg.model, resolve=True),
+                        "stage_cfg": OmegaConf.to_container(cfg.stage, resolve=True),
+                        "dataset_cfg": OmegaConf.to_container(cfg.dataset, resolve=True),
+                        "seed": int(cfg.seed),
                         "best_val_acc": best_val_acc,
                     },
                     ckpt_path,

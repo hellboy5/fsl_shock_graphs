@@ -57,8 +57,15 @@ def main(cfg: DictConfig):
     device = torch.device(cfg.device if torch.cuda.is_available() else "cpu")
 
     ckpt_dir = os.path.join(cfg.save_dir, "checkpoints")
-    os.makedirs(ckpt_dir, exist_ok=True)
     ckpt_path = os.path.join(ckpt_dir, "best_model.pth")
+    if os.path.abspath(ckpt_path) == os.path.abspath(cfg.checkpoint_path):
+        raise ValueError("Stage-2 save_dir would overwrite its own Stage-1 checkpoint_path.")
+    if os.path.exists(ckpt_path) and not OmegaConf.select(cfg, "overwrite", default=False):
+        raise FileExistsError(
+            f"Checkpoint already exists at {ckpt_path}. "
+            "Pass +overwrite=true or set a new save_dir to avoid clobbering."
+        )
+    os.makedirs(ckpt_dir, exist_ok=True)
     OmegaConf.save(cfg, os.path.join(cfg.save_dir, "config.yaml"))
 
     model, s1_ckpt = load_checkpoint(cfg.checkpoint_path, device)
